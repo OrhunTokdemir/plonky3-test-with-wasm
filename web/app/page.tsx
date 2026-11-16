@@ -41,6 +41,7 @@ type Phase = {
   ballots: Ballots;
   electionId: number;
   root: number[];
+  rootSignature: number[];
 };
 
 /** Setup an election, prove all voters on `threads` workers (job queue), verify each on the coordinator. */
@@ -49,9 +50,9 @@ async function runPhase(name: string, threads: number, coord: Worker, onUpdate: 
   await Promise.all(provers.map((w) => call(w, { cmd: "ping" }))); // wasm compiled before timing
 
   const setup = await call(coord, { cmd: "setup" });
-  const { secrets, electionId, root } = setup;
+  const { secrets, electionId, root, rootSignature } = setup;
   const ballots: Ballots = {};
-  const phase: Phase = { name, threads, setupMs: setup.ms, wallMs: 0, rows: [], attacks: [], tally: [], ballots, electionId, root };
+  const phase: Phase = { name, threads, setupMs: setup.ms, wallMs: 0, rows: [], attacks: [], tally: [], ballots, electionId, root, rootSignature };
 
   let next = 0;
   const t0 = performance.now();
@@ -94,6 +95,7 @@ type Agg = {
   aggregateMs: number;
   kib: number;
   proofFile: string;
+  ballotDir: string;
   statement: number[];
   ballotBoxTally: number[];
   deriveMs: number;
@@ -118,13 +120,13 @@ async function runAggregate(phase: Phase, onUpdate: (a: Agg) => void): Promise<A
   const res = await fetch("/api/aggregate", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ root: phase.root, electionId: phase.electionId, ballots }),
+    body: JSON.stringify({ root: phase.root, rootSignature: phase.rootSignature, electionId: phase.electionId, ballots }),
   });
   const out = await res.json();
   if (!out.ok) throw new Error(`native aggregator: ${out.error}`);
   const statement: number[] = out.statement;
   const agg: Agg = {
-    roundTripMs: performance.now() - t0, aggregateMs: out.aggregateMs, kib: out.proofBytes / 1024, proofFile: out.proofFile,
+    roundTripMs: performance.now() - t0, aggregateMs: out.aggregateMs, kib: out.proofBytes / 1024, proofFile: out.proofFile, ballotDir: out.ballotDir,
     statement, ballotBoxTally: phase.tally, deriveMs: out.deriveMs, verifyMs: out.verifyMs, verify: out.verify, receipts: [],
   };
   onUpdate({ ...agg });
@@ -205,6 +207,7 @@ function AggView({ a }: { a: Agg }) {
       <div>
         native aggregate (verify 8 STARKs in-circuit + prove): <b>{fmt(a.aggregateMs)} ms</b>, proof {fmt(a.kib)} KiB → {a.proofFile}
       </div>
+      <div>individual ballot proofs saved → {a.ballotDir}/</div>
       <div>eligibility root: {hex(a.statement.slice(0, 8))} · election: {a.statement[8]}</div>
       <div>receipt root: {hex(a.statement.slice(RECEIPT_ROOT, RECEIPT_ROOT + 8))}</div>
       <div>

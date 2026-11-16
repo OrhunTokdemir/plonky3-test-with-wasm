@@ -8,6 +8,7 @@ use voter_stark::tree::NUM_LEAVES;
 
 const ELECTION_ID: u32 = 2026;
 const PROOF_DIR: &str = "proofs";
+const BALLOT_DIR: &str = "proofs/ballots";
 
 fn main() {
     println!("== Registration ==");
@@ -48,7 +49,7 @@ fn main() {
             result
         );
         assert!(result.is_ok());
-        let path = proof_store::save(PROOF_DIR, &signed, &ballot).expect("saving proof");
+        let path = proof_store::save(BALLOT_DIR, &signed, &ballot).expect("saving proof");
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         println!("    saved {} ({} KiB on disk)", path.display(), size / 1024);
         ballots.push(ballot);
@@ -95,12 +96,22 @@ fn aggregate_demo(
     println!("\n== Recursive aggregation ({NUM_LEAVES} proofs -> 1) ==");
     let t = Instant::now();
     let bundle = aggregate(ballot_box.accepted(), signed).expect("aggregation failed");
+    let bytes = serialize_agg(&bundle.proof);
     println!(
         "  aggregate proof {} KiB in {} ms",
-        serialize_agg(&bundle.proof).len() / 1024,
+        bytes.len() / 1024,
         t.elapsed().as_millis()
     );
     let st = &bundle.statement;
+    let hex: String = st
+        .receipt_root
+        .iter()
+        .map(|x| format!("{:08x}", p3_field::PrimeField32::as_canonical_u32(x)))
+        .collect();
+    let path = format!("{PROOF_DIR}/aggregate-{hex}.bin");
+    std::fs::create_dir_all(PROOF_DIR).expect("creating proof dir");
+    std::fs::write(&path, &bytes).expect("saving aggregate proof");
+    println!("  saved {path}");
     println!("  receipt root = {} | tally {:?}", digest_hex(&st.receipt_root), st.tally);
     let t = Instant::now();
     let verifier = AggregateVerifier::derive().expect("verifier key");

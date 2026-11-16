@@ -16,7 +16,7 @@ self.onmessage = async ({ data: msg }) => {
         break;
       case "setup":
         election = new Election();
-        out = { secrets: election.secrets(), electionId: election.election_id(), root: Array.from(election.root()) };
+        out = { secrets: election.secrets(), electionId: election.election_id(), root: Array.from(election.root()), rootSignature: Array.from(election.root_signature()) };
         break;
       case "prove": {
         const b = prove_ballot(msg.secrets, msg.electionId, msg.index, msg.vote);

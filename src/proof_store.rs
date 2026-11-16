@@ -1,4 +1,4 @@
-//! Portable binary ballot files: `proofs/<nullifier-hex>.bin`.
+//! Portable binary ballot files: `proofs/ballots/<nullifier-hex>.bin`.
 //!
 //! Layout: `MAGIC` followed by the postcard encoding of [`ProofFile`]. The proof itself is the
 //! same postcard bytes that [`crate::stark::serialize`] produces, so the file is barely larger

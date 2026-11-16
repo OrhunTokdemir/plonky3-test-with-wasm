@@ -32,6 +32,7 @@ can check their own vote against.
                                                                                    aggregate 8 → 1 (recursive)
                                                                                    derive verifier key, verify
                                        ◀──── statement + 8 receipt paths ──────── save proofs/aggregate-*.bin
+                                                                                   + proofs/ballots/<nullifier>.bin
  voter-device worker (wasm)
    verify_receipt(own nullifier, own vote, own path, receipt_root)  → ✓ / ✗
 ```
@@ -46,7 +47,7 @@ memory. Ballot proving and verifying and the receipt checks stay in the browser.
 | `src/stark.rs` | ZK uni-stark config (hiding FRI, salted Merkle), `prove_eligibility` / `verify_eligibility` |
 | `src/hash.rs`, `src/tree.rs` | Native Poseidon2 hashes (leaf, compress, nullifier, receipt leaf) and the Merkle tree |
 | `src/registry.rs`, `src/ballot.rs` | Registrar (ML-DSA-65 signed root), `BallotBox` (verify, nullifier set, tally) |
-| `src/proof_store.rs` | Portable ballot files `proofs/<nullifier>.bin` |
+| `src/proof_store.rs` | Portable ballot files `proofs/ballots/<nullifier>.bin` |
 | `src/receipts.rs` | Receipt tree, `verify_receipt`, path encoding for wasm/JSON |
 | `src/aggregate.rs` | *(feature `aggregation`)* recursion configs, the 8→1 circuit, `aggregate`, `AggregateVerifier` |
 | `src/bin/aggregator.rs` | *(feature `aggregation`)* JSON stdin→stdout aggregator used by the web app |

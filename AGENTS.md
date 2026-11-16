@@ -76,8 +76,10 @@ Always build and test with `--release`; recursion is unusably slow in debug.
 - Read `web/AGENTS.md`: this Next.js version has breaking changes, so check
   `web/node_modules/next/dist/docs/` before using Next-specific APIs.
 - API contract: `POST /api/aggregate` with
-  `{ root, electionId, ballots: [{ nullifier, vote, proof }] }`. It returns
-  `{ ok, aggregateMs, deriveMs, verifyMs, verify, proofBytes, proofFile, statement[20], receipts[8][27] }`.
+  `{ root, rootSignature, electionId, ballots: [{ nullifier, vote, proof }] }`. It returns
+  `{ ok, aggregateMs, deriveMs, verifyMs, verify, proofBytes, proofFile, ballotDir, ballotFiles[8], statement[20], receipts[8][27] }`.
+  The aggregate goes to `proofs/aggregate-<receipt-root>.bin`, each ballot to
+  `proofs/ballots/<nullifier>.bin` (`proof_store` format, with the root signature embedded).
 - The route strips `LD_PRELOAD` before spawning the native binary. Editor extensions inject Node
   addons that crash it.
 - `web/public/pkg/` is generated; never edit it by hand.

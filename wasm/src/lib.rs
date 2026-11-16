@@ -56,6 +56,12 @@ impl Election {
         self.signed.root.map(|x| x.as_canonical_u32()).to_vec()
     }
 
+    /// ML-DSA-65 encoded registrar signature over `(election_id, root)`; the native aggregator
+    /// embeds it in each saved ballot file so the file verifies on its own.
+    pub fn root_signature(&self) -> Vec<u8> {
+        self.signed.signature.encode().to_vec()
+    }
+
     /// Verify and record a ballot. Returns `Ok(())` or the `BallotError` as text.
     pub fn submit(&mut self, nullifier: &[u32], vote: u32, proof: &[u8]) -> Result<String, JsError> {
         let ballot = Ballot {
