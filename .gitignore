@@ -36,3 +36,9 @@ yarn-error.log*
 .vscode/
 .DS_Store
 *.pem
+
+# ---- chain/ (Foundry + Rust uploader) ----
+/chain/target/
+/chain/out/
+/chain/cache/
+/chain/deployments/

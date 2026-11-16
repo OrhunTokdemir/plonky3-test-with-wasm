@@ -1,0 +1,13 @@
+[profile.default]
+src = "contracts"
+test = "test"
+out = "out"
+cache_path = "cache"
+libs = []
+solc_version = "0.8.28"
+evm_version = "prague"
+optimizer = true
+optimizer_runs = 200
+# The registry reassembles a ~340 KB proof in memory; give tests room.
+gas_limit = 1000000000
+memory_limit = 1073741824
