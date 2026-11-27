@@ -11,7 +11,7 @@ use voter_stark::hash::{DIGEST, Digest, F, hash_leaf, nullifier};
 use voter_stark::receipts::{decode_path, verify_receipt as check_receipt};
 use voter_stark::registry::{Registrar, SignedRoot, Voter};
 use voter_stark::stark::{prove_eligibility, serialize};
-use voter_stark::tree::{MerkleTree, NUM_LEAVES};
+use voter_stark::tree::{DEFAULT_DEPTH, MAX_DEPTH, MIN_DEPTH, MerkleTree, depth_supported};
 use wasm_bindgen::prelude::*;
 
 const ELECTION_ID: u32 = 2026;
@@ -25,11 +25,13 @@ pub struct Election {
 
 #[wasm_bindgen]
 impl Election {
-    /// ML-DSA-65 keygen, register 8 voters, sign the root, open the ballot box.
+    /// ML-DSA-65 keygen, register `2^depth` voters, sign `(election_id, depth, root)`, open the
+    /// ballot box. `depth` must be in `min_depth()..=max_depth()`.
     #[wasm_bindgen(constructor)]
-    pub fn new() -> Result<Election, JsError> {
+    pub fn new(depth: u32) -> Result<Election, JsError> {
+        let depth = checked_depth(depth)?;
         let registrar = Registrar::new();
-        let (voters, _tree, signed) = registrar.register(ELECTION_ID);
+        let (voters, _tree, signed) = registrar.register_with_depth(ELECTION_ID, depth);
         let ballot_box = BallotBox::new(signed.clone(), &registrar.verifying_key())
             .map_err(|e| JsError::new(&format!("{e:?}")))?;
         Ok(Election {
@@ -39,7 +41,7 @@ impl Election {
         })
     }
 
-    /// All voter secrets, flattened (NUM_LEAVES x DIGEST). Handed to prover workers.
+    /// All voter secrets, flattened (2^depth x DIGEST). Handed to prover workers.
     pub fn secrets(&self) -> Vec<u32> {
         self.voters
             .iter()
@@ -51,12 +53,17 @@ impl Election {
         self.signed.election_id
     }
 
+    /// Voter-tree depth (signed together with the root).
+    pub fn depth(&self) -> u32 {
+        self.signed.depth
+    }
+
     /// Registrar-signed eligibility root; the native aggregator needs it.
     pub fn root(&self) -> Vec<u32> {
         self.signed.root.map(|x| x.as_canonical_u32()).to_vec()
     }
 
-    /// ML-DSA-65 encoded registrar signature over `(election_id, root)`; the native aggregator
+    /// ML-DSA-65 encoded registrar signature over `(election_id, depth, root)`; the native aggregator
     /// embeds it in each saved ballot file so the file verifies on its own.
     pub fn root_signature(&self) -> Vec<u8> {
         self.signed.signature.encode().to_vec()
@@ -103,23 +110,26 @@ impl ProvedBallot {
     }
 }
 
-/// Voter side: rebuild the tree from the secrets and prove eligibility for voter `index`.
+/// Voter side: rebuild the depth-`depth` tree from the secrets and prove eligibility for voter
+/// `index`.
 #[wasm_bindgen]
 pub fn prove_ballot(
     secrets: &[u32],
     election_id: u32,
+    depth: u32,
     index: usize,
     vote: u32,
 ) -> Result<ProvedBallot, JsError> {
-    if secrets.len() != NUM_LEAVES * DIGEST || index >= NUM_LEAVES {
+    let n = 1usize << checked_depth(depth)?;
+    if secrets.len() != n * DIGEST || index >= n {
         return Err(JsError::new("bad secrets length or voter index"));
     }
     let secrets: Vec<Digest> = secrets
         .chunks(DIGEST)
         .map(to_digest)
         .collect::<Result<_, _>>()?;
-    let leaves: [Digest; NUM_LEAVES] = core::array::from_fn(|i| hash_leaf(&secrets[i]));
-    let tree = MerkleTree::new(leaves);
+    let leaves: Vec<Digest> = secrets.iter().map(hash_leaf).collect();
+    let tree = MerkleTree::new(&leaves);
     let secret = secrets[index];
     let nf = nullifier(&secret, election_id);
     let witness = Witness {
@@ -136,8 +146,28 @@ pub fn prove_ballot(
 }
 
 #[wasm_bindgen]
-pub fn num_voters() -> usize {
-    NUM_LEAVES
+pub fn min_depth() -> u32 {
+    MIN_DEPTH as u32
+}
+
+#[wasm_bindgen]
+pub fn max_depth() -> u32 {
+    MAX_DEPTH as u32
+}
+
+#[wasm_bindgen]
+pub fn default_depth() -> u32 {
+    DEFAULT_DEPTH as u32
+}
+
+fn checked_depth(depth: u32) -> Result<usize, JsError> {
+    let d = depth as usize;
+    if !depth_supported(d) {
+        return Err(JsError::new(&format!(
+            "tree depth must be in {MIN_DEPTH}..={MAX_DEPTH}, got {depth}"
+        )));
+    }
+    Ok(d)
 }
 
 #[wasm_bindgen]

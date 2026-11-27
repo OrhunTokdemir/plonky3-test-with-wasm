@@ -7,13 +7,15 @@ can check their own vote against.
 
 > **NOT AUDITED.** Research code. Do not use for real elections.
 
-- 8 registered voters (depth-3 Poseidon2 Merkle tree); a leaf is `H(secret)`.
+- `2^depth` registered voters in a Poseidon2 Merkle tree; a leaf is `H(secret)`. The depth
+  (1–5, default 3 = 8 voters) is chosen per election, e.g. in the web GUI.
 - A voter proves "I know a secret whose leaf is in the tree with this root" and publishes a
   nullifier `H(secret, election_id)` (stops double voting) plus their vote. The proof reveals
   nothing else.
-- The registrar signs `(election_id, root)` with **ML-DSA-65** (FIPS 204).
+- The registrar signs `(election_id, depth, root)` with **ML-DSA-65** (FIPS 204). The signed
+  depth selects the `VoterAir` that every ballot is verified against.
 - Everything is hash-based (Poseidon2 over BabyBear, FRI): no elliptic curves or factoring.
-- A native **aggregator** verifies all 8 ballot STARKs *inside a recursive circuit*
+- A native **aggregator** verifies all `2^depth` ballot STARKs *inside a recursive circuit*
   ([Plonky3-recursion](https://github.com/Plonky3/Plonky3-recursion)) and outputs one proof of
   `(eligibility_root, election_id, receipt_root, tally)`. Each voter gets a Merkle receipt path
   and checks **only their own** `(nullifier, vote)` against `receipt_root`.
@@ -27,35 +29,38 @@ can check their own vote against.
    prove_ballot()                     Election: registrar +
                                       ballot box (verify each,
                                       reject double votes, tally)
-        │ Aggregate phase
-        └── POST /api/aggregate ─────▶ app/api/aggregate/route.ts ──stdin JSON──▶ target/release/aggregator
-                                                                                   aggregate 8 → 1 (recursive)
-                                                                                   derive verifier key, verify
-                                       ◀──── statement + 8 receipt paths ──────── save proofs/aggregate-*.bin
-                                                                                   + proofs/ballots/<nullifier>.bin
+        │ Aggregate phase (background job)
+        ├── POST /api/aggregate ─────▶ app/api/aggregate/route.ts ─▶ jobs.ts queue ──stdin JSON──▶ target/release/aggregator
+        │   ◀── 202 { jobId }                                                          aggregate 2^d → 1 (recursive)
+        └── GET /api/aggregate/<id> ─▶ app/api/aggregate/[id]/route.ts                 derive verifier key, verify
+            (poll: stage, elapsed)     ◀──── statement + 2^d receipt paths ─────────── save proofs/aggregate-*.bin
+                                                                                       + proofs/ballots/<nullifier>.bin
  voter-device worker (wasm)
    verify_receipt(own nullifier, own vote, own path, receipt_root)  → ✓ / ✗
 ```
 
 Recursive aggregation runs natively because it is far too heavy for wasm. Compiling the
 recursion crates for wasm takes more than 35 minutes, and aggregation peaks around 2.3 GB of
-memory. Ballot proving and verifying and the receipt checks stay in the browser.
+memory for 8 ballots (growing roughly linearly with the ballot count). Next.js only queues it as
+a background job and the page polls the job's stage; results are also kept in
+`proofs/jobs/<id>.json`. Ballot proving and verifying and the receipt checks stay in the browser.
 
 | Path | What |
 |---|---|
-| `src/air.rs` | `VoterAir`: one Poseidon2 permutation per row (leaf, 3 Merkle levels, nullifier), vote range check, public-value layout `pv` |
-| `src/stark.rs` | ZK uni-stark config (hiding FRI, salted Merkle), `prove_eligibility` / `verify_eligibility` |
-| `src/hash.rs`, `src/tree.rs` | Native Poseidon2 hashes (leaf, compress, nullifier, receipt leaf) and the Merkle tree |
+| `src/air.rs` | `VoterAir::new(depth)`: one Poseidon2 permutation per row (leaf, `depth` Merkle levels, nullifier), vote range check, public-value layout `pv` |
+| `src/stark.rs` | ZK uni-stark config (hiding FRI, salted Merkle), `prove_eligibility` / `verify_eligibility_at(depth)` |
+| `src/hash.rs`, `src/tree.rs` | Native Poseidon2 hashes (leaf, compress, nullifier, receipt leaf) and the Merkle tree (`MIN_DEPTH..=MAX_DEPTH`) |
 | `src/registry.rs`, `src/ballot.rs` | Registrar (ML-DSA-65 signed root), `BallotBox` (verify, nullifier set, tally) |
 | `src/proof_store.rs` | Portable ballot files `proofs/ballots/<nullifier>.bin` |
 | `src/receipts.rs` | Receipt tree, `verify_receipt`, path encoding for wasm/JSON |
-| `src/aggregate.rs` | *(feature `aggregation`)* recursion configs, the 8→1 circuit, `aggregate`, `AggregateVerifier` |
+| `src/aggregate.rs` | *(feature `aggregation`)* recursion configs, the 2^depth→1 circuit, `aggregate`, `AggregateVerifier::derive_for(depth)` |
 | `src/bin/aggregator.rs` | *(feature `aggregation`)* JSON stdin→stdout aggregator used by the web app |
 | `src/main.rs` | CLI demo: register, vote, attacks, stored proof, aggregation, receipts, tally |
 | `tests/negative.rs` | Soundness and negative tests for ballots (15) |
-| `tests/aggregation.rs` | Aggregation and receipt tests (12) |
+| `tests/depth.rs` | Runtime tree depth: every depth proves/verifies, depth bound to the signature (5) |
+| `tests/aggregation.rs` | Aggregation and receipt tests (12, plus 2 slow `--ignored` ones at depths 1 and 4) |
 | `wasm/` | wasm-bindgen wrapper (`Election`, `prove_ballot`, `verify_receipt`), built without `aggregation` |
-| `web/` | Next.js benchmark UI, Web Workers (`public/worker.js`), aggregation API route |
+| `web/` | Next.js benchmark UI (tree-depth input), Web Workers (`public/worker.js`), background aggregation job API |
 
 ### Public statements
 
@@ -112,6 +117,8 @@ Measured on the development machine, single-threaded native unless noted:
 |---|---|
 | Ballot proof | about 117 KiB, prove 0.5–0.9 s, verify about 8 ms |
 | Aggregate 8 → 1 | 106–150 s, about 2.3 GB peak RSS, about 330–340 KiB |
+| Aggregate 2 → 1 (depth 1) | about 21–26 s, about 290 KiB |
+| Aggregate 16 → 1 (depth 4) | about 197 s, about 4.7 GB peak RSS |
 | Derive the aggregate verifier key from scratch | 22–30 s |
 | Verify the aggregate | about 20 ms |
 | wasm bundle | 819 KiB |
@@ -135,7 +142,10 @@ Measured on the development machine, single-threaded native unless noted:
 - **Invalid-child test gap:** a ballot whose vote was changed after proving is rejected while
   the aggregator rebuilds its FRI query paths, before the circuit runs. Duplicate nullifiers and
   mixed elections are rejected inside the circuit.
-- **Fixed batch size:** 8 ballots per aggregate.
+- **Batch size = voter count:** one aggregate covers all `2^depth` ballots, so aggregation
+  memory caps the depth at 5 (32 ballots). Larger electorates would need 2→1 tree aggregation.
+- **Job state is in memory:** the job queue lives in the Next.js server process; finished
+  results persist in `proofs/jobs/`, but a job still running when the server stops is lost.
 - **Dev tooling:** tools that `LD_PRELOAD` a Node addon into `next dev`, such as the Console
   Ninja extension, would crash the native child process. The API route strips `LD_PRELOAD`.
 

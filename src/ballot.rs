@@ -9,7 +9,7 @@ use p3_field::PrimeField32;
 use crate::air::{NUM_CANDIDATES, Witness, public_values};
 use crate::hash::{Digest, nullifier};
 use crate::registry::{SignedRoot, Voter};
-use crate::stark::{deserialize, prove_eligibility, serialize, verify_eligibility};
+use crate::stark::{deserialize, prove_eligibility, serialize, verify_eligibility_at};
 use crate::tree::MerkleTree;
 
 /// What a voter submits. Contains no identity, leaf or path.
@@ -86,7 +86,8 @@ impl BallotBox {
             self.signed.election_id,
             ballot.vote,
         );
-        verify_eligibility(&proof, &pis).map_err(BallotError::InvalidProof)
+        verify_eligibility_at(&proof, &pis, self.signed.depth())
+            .map_err(BallotError::InvalidProof)
     }
 
     pub fn submit(&mut self, ballot: &Ballot) -> Result<(), BallotError> {

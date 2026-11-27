@@ -5,20 +5,23 @@ use ml_dsa::{Generate, MlDsa65, Signature, SigningKey, VerifyingKey};
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
 
 use crate::hash::{DIGEST, Digest, F, hash_leaf};
-use crate::tree::{MerkleTree, NUM_LEAVES};
+use crate::tree::{DEFAULT_DEPTH, MerkleTree, depth_supported};
 
-const ROOT_DOMAIN: &[u8] = b"voter-stark/signed-root/v1";
+const ROOT_DOMAIN: &[u8] = b"voter-stark/signed-root/v2";
 
 #[derive(Clone)]
 pub struct SignedRoot {
     pub election_id: u32,
+    /// Voter-tree depth: selects the `VoterAir` every ballot is verified against.
+    pub depth: u32,
     pub root: Digest,
     pub signature: Signature<MlDsa65>,
 }
 
-fn root_message(election_id: u32, root: &Digest) -> Vec<u8> {
+fn root_message(election_id: u32, depth: u32, root: &Digest) -> Vec<u8> {
     let mut m = ROOT_DOMAIN.to_vec();
     m.extend_from_slice(&election_id.to_le_bytes());
+    m.extend_from_slice(&depth.to_le_bytes());
     for x in root {
         m.extend_from_slice(&x.as_canonical_u32().to_le_bytes());
     }
@@ -26,9 +29,19 @@ fn root_message(election_id: u32, root: &Digest) -> Vec<u8> {
 }
 
 impl SignedRoot {
+    /// Signature valid over `(election_id, depth, root)` and the depth is supported.
     pub fn verify(&self, vk: &VerifyingKey<MlDsa65>) -> bool {
-        vk.verify(&root_message(self.election_id, &self.root), &self.signature)
-            .is_ok()
+        depth_supported(self.depth as usize)
+            && vk
+                .verify(
+                    &root_message(self.election_id, self.depth, &self.root),
+                    &self.signature,
+                )
+                .is_ok()
+    }
+
+    pub fn depth(&self) -> usize {
+        self.depth as usize
     }
 }
 
@@ -66,20 +79,33 @@ impl Registrar {
         self.signing_key.verifying_key()
     }
 
-    /// Register `NUM_LEAVES` voters: each gets a secret, the tree stores only `H(secret)`.
+    /// Register `2^DEFAULT_DEPTH` voters. See [`Registrar::register_with_depth`].
     pub fn register(&self, election_id: u32) -> (Vec<Voter>, MerkleTree, SignedRoot) {
-        let voters: Vec<Voter> = (0..NUM_LEAVES)
+        self.register_with_depth(election_id, DEFAULT_DEPTH)
+    }
+
+    /// Register `2^depth` voters: each gets a secret, the tree stores only `H(secret)`.
+    /// The registrar signs `(election_id, depth, root)`. Panics on an unsupported depth.
+    pub fn register_with_depth(
+        &self,
+        election_id: u32,
+        depth: usize,
+    ) -> (Vec<Voter>, MerkleTree, SignedRoot) {
+        assert!(depth_supported(depth), "unsupported tree depth {depth}");
+        let voters: Vec<Voter> = (0..1usize << depth)
             .map(|index| Voter {
                 index,
                 secret: random_secret(),
             })
             .collect();
-        let leaves: [Digest; NUM_LEAVES] = core::array::from_fn(|i| hash_leaf(&voters[i].secret));
-        let tree = MerkleTree::new(leaves);
+        let leaves: Vec<Digest> = voters.iter().map(|v| hash_leaf(&v.secret)).collect();
+        let tree = MerkleTree::new(&leaves);
         let root = tree.root();
-        let signature = self.signing_key.sign(&root_message(election_id, &root));
+        let depth = depth as u32;
+        let signature = self.signing_key.sign(&root_message(election_id, depth, &root));
         let signed = SignedRoot {
             election_id,
+            depth,
             root,
             signature,
         };

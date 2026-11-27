@@ -21,6 +21,7 @@ use rand::rngs::StdRng;
 
 use crate::air::{VoterAir, Witness, generate_trace};
 use crate::hash::{F, perm};
+use crate::tree::{DEFAULT_DEPTH, depth_supported};
 
 type Perm = Poseidon2BabyBear<16>;
 pub(crate) type Hash = PaddingFreeSponge<Perm, 16, 8, 8>;
@@ -127,13 +128,27 @@ pub fn config() -> Config {
     }
 }
 
+/// Prove with the AIR for the witness path's depth.
 pub fn prove_eligibility(witness: &Witness, public_values: &[F]) -> Result<Proof, String> {
+    let depth = witness.path.depth();
+    if !depth_supported(depth) || witness.path.bits.len() != depth {
+        return Err(format!("unsupported tree depth {depth}"));
+    }
     let trace = generate_trace(witness);
-    prove(&config(), &VoterAir::default(), trace, public_values).map_err(|e| format!("{e:?}"))
+    prove(&config(), &VoterAir::new(depth), trace, public_values).map_err(|e| format!("{e:?}"))
 }
 
+/// Verify against the default-depth AIR. See [`verify_eligibility_at`].
 pub fn verify_eligibility(proof: &Proof, public_values: &[F]) -> Result<(), String> {
-    verify(&config(), &VoterAir::default(), proof, public_values).map_err(|e| format!("{e:?}"))
+    verify_eligibility_at(proof, public_values, DEFAULT_DEPTH)
+}
+
+/// Verify against the AIR for a tree of `depth` levels (the depth signed with the root).
+pub fn verify_eligibility_at(proof: &Proof, public_values: &[F], depth: usize) -> Result<(), String> {
+    if !depth_supported(depth) {
+        return Err(format!("unsupported tree depth {depth}"));
+    }
+    verify(&config(), &VoterAir::new(depth), proof, public_values).map_err(|e| format!("{e:?}"))
 }
 
 pub fn serialize(proof: &Proof) -> Vec<u8> {

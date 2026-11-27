@@ -1,20 +1,24 @@
 //! Native aggregator service: one JSON request on stdin, one JSON response on stdout.
 //!
 //! Recursive aggregation is too heavy for wasm, so the web app's API route
-//! (`web/app/api/aggregate/route.ts`) runs this binary. It aggregates the browser's 8 ballots,
+//! (`web/app/api/aggregate/route.ts`) runs this binary as a background job. It aggregates the
+//! browser's `2^depth` ballots,
 //! verifies the aggregate with an independently derived key, saves the aggregate proof under
 //! `proofs/` and each ballot as a portable file under `proofs/ballots/`, and returns the public statement plus every ballot's receipt path. The browser then lets each
 //! voter check their own receipt in wasm.
 //!
-//! Request:  `{ root: [u32; 8], rootSignature: [u8], electionId, ballots: [{ nullifier: [u32; 8], vote, proof: [u8] }] }`
-//! Response: `{ ok, error?, aggregateMs, deriveMs, verifyMs, verify, proofBytes, proofFile,
-//!              ballotDir, ballotFiles: [string; 8], statement: [u32; 20], receipts: [[u32; 27]; 8] }` (`receipts[i]` is ballot `i`'s path)
+//! Request:  `{ root: [u32; 8], rootSignature: [u8], electionId, depth,
+//!              ballots: [{ nullifier: [u32; 8], vote, proof: [u8] }; 2^depth] }`
+//! Response: `{ ok, error?, depth, aggregateMs, deriveMs, verifyMs, verify, proofBytes, proofFile,
+//!              ballotDir, ballotFiles: [string; n], statement: [u32; 20], receipts: [[u32; 9·depth]; n] }`
+//!           with `n = 2^depth` (`receipts[i]` is ballot `i`'s path)
 //!
-//! `rootSignature` is the registrar's ML-DSA-65 signature over `(electionId, root)`. It is stored
+//! `rootSignature` is the registrar's ML-DSA-65 signature over `(electionId, depth, root)`. It is stored
 //! in each ballot file, not checked here (this service has no registrar key); whoever loads a file
 //! checks it against their pinned key with `proof_store::verify_file`.
 //!
-//! Progress goes to stderr.
+//! Progress goes to stderr; lines starting with `stage: ` name the current step, and the web
+//! app's job runner shows them in the GUI.
 
 use std::io::Read;
 use std::time::Instant;
@@ -28,6 +32,7 @@ use voter_stark::hash::{Digest, F};
 use voter_stark::proof_store;
 use voter_stark::receipts::encode_path;
 use voter_stark::registry::SignedRoot;
+use voter_stark::tree::{MAX_DEPTH, MIN_DEPTH, depth_supported};
 
 const PROOF_DIR: &str = "proofs";
 const BALLOT_DIR: &str = "proofs/ballots";
@@ -38,6 +43,7 @@ struct Request {
     root: [u32; 8],
     root_signature: Vec<u8>,
     election_id: u32,
+    depth: u32,
     ballots: Vec<BallotIn>,
 }
 
@@ -54,6 +60,7 @@ struct Response {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    depth: u32,
     aggregate_ms: f64,
     derive_ms: f64,
     verify_ms: f64,
@@ -81,8 +88,20 @@ fn run() -> Result<Response, String> {
         .map_err(|e| e.to_string())?;
     let req: Request = serde_json::from_str(&input).map_err(|e| format!("bad request: {e}"))?;
     let root = digest(&req.root).ok_or("non-canonical root")?;
+    let depth = req.depth as usize;
+    if !depth_supported(depth) {
+        return Err(format!("depth {depth} outside {MIN_DEPTH}..={MAX_DEPTH}"));
+    }
+    if req.ballots.len() != 1 << depth {
+        return Err(format!(
+            "depth {depth} needs {} ballots, got {}",
+            1 << depth,
+            req.ballots.len()
+        ));
+    }
     let signed = SignedRoot {
         election_id: req.election_id,
+        depth: req.depth,
         root,
         signature: Signature::<MlDsa65>::try_from(req.root_signature.as_slice())
             .map_err(|_| "malformed root signature")?,
@@ -99,19 +118,21 @@ fn run() -> Result<Response, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    eprintln!("aggregating {} ballots…", ballots.len());
+    eprintln!("stage: aggregating {} ballots (depth {depth})", ballots.len());
     let t = Instant::now();
     let bundle = aggregate_for_root(&ballots, &root, req.election_id).map_err(|e| format!("{e:?}"))?;
     let aggregate_ms = ms(t);
 
-    eprintln!("deriving verifier key…");
+    eprintln!("stage: deriving verifier key");
     let t = Instant::now();
-    let verifier = AggregateVerifier::derive().map_err(|e| format!("{e:?}"))?;
+    let verifier = AggregateVerifier::derive_for(depth).map_err(|e| format!("{e:?}"))?;
     let derive_ms = ms(t);
+    eprintln!("stage: verifying aggregate");
     let t = Instant::now();
     let verify = format!("{:?}", verifier.verify(&bundle.proof, &bundle.statement));
     let verify_ms = ms(t);
 
+    eprintln!("stage: saving proofs");
     let bytes = serialize_agg(&bundle.proof);
     let hex: String = bundle
         .statement
@@ -138,6 +159,7 @@ fn run() -> Result<Response, String> {
     Ok(Response {
         ok: true,
         error: None,
+        depth: req.depth,
         aggregate_ms,
         derive_ms,
         verify_ms,

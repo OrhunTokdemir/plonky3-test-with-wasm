@@ -1,39 +1,37 @@
-// Recursive aggregation is too heavy for wasm, so it runs natively: this route pipes the
-// browser's ballots into the Rust `aggregator` binary (src/bin/aggregator.rs) and returns its
+// Recursive aggregation is too heavy for wasm, so it runs natively in the background:
+// POST queues a job that pipes the browser's ballots into the Rust `aggregator` binary
+// (src/bin/aggregator.rs) and returns `202 { jobId }` immediately. Poll
+// `GET /api/aggregate/<jobId>` (./[id]/route.ts) for the stage and, once done, the aggregator's
 // JSON (aggregate statement, timings, and every ballot's receipt path).
 // Build the binary first with `npm run aggregator`.
 
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import path from "node:path";
+import { BIN, startJob } from "./jobs";
 
 export const runtime = "nodejs";
 
-const REPO = path.resolve(process.cwd(), "..");
-const BIN = path.join(REPO, "target", "release", process.platform === "win32" ? "aggregator.exe" : "aggregator");
+// Must match `MIN_DEPTH..=MAX_DEPTH` in src/tree.rs (the aggregator re-checks).
+const MIN_DEPTH = 1;
+const MAX_DEPTH = 5;
 
 export async function POST(request: Request) {
   if (!existsSync(BIN)) {
     return Response.json({ ok: false, error: `native aggregator not built: run \`npm run aggregator\` (expected ${BIN})` }, { status: 500 });
   }
   const body = await request.text();
-  const { code, stdout, stderr } = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-    // Dev tooling (e.g. editor extensions) can LD_PRELOAD Node addons into the dev server;
-    // they must not leak into the native binary, which would fail to load them.
-    const { LD_PRELOAD: _ld, DYLD_INSERT_LIBRARIES: _dyld, ...env } = process.env;
-    const child = spawn(BIN, [], { cwd: REPO, env });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d) => (stdout += d));
-    child.stderr.on("data", (d) => (stderr += d));
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
-    child.stdin.end(body);
-  });
+  let req: { depth?: unknown; ballots?: unknown };
   try {
-    const out = JSON.parse(stdout);
-    return Response.json(out, { status: out.ok ? 200 : 400 });
+    req = JSON.parse(body);
   } catch {
-    return Response.json({ ok: false, error: `aggregator exited with ${code}: ${stderr.slice(-2000)}` }, { status: 500 });
+    return Response.json({ ok: false, error: "body is not JSON" }, { status: 400 });
   }
+  const depth = req.depth;
+  if (typeof depth !== "number" || !Number.isInteger(depth) || depth < MIN_DEPTH || depth > MAX_DEPTH) {
+    return Response.json({ ok: false, error: `depth must be an integer in ${MIN_DEPTH}..=${MAX_DEPTH}` }, { status: 400 });
+  }
+  if (!Array.isArray(req.ballots) || req.ballots.length !== 2 ** depth) {
+    return Response.json({ ok: false, error: `depth ${depth} needs exactly ${2 ** depth} ballots` }, { status: 400 });
+  }
+  const job = startJob(body, depth, req.ballots.length);
+  return Response.json({ ok: true, jobId: job.id, status: job.status, stage: job.stage }, { status: 202 });
 }

@@ -1,19 +1,30 @@
 use std::time::Instant;
 
-use voter_stark::air::{NUM_COLS, NUM_CANDIDATES, TRACE_ROWS};
+use voter_stark::air::{NUM_CANDIDATES, TRACE_ROWS, num_cols};
 use voter_stark::ballot::{BallotBox, cast_ballot};
 use voter_stark::proof_store;
 use voter_stark::registry::{Registrar, digest_hex};
-use voter_stark::tree::NUM_LEAVES;
+use voter_stark::tree::{DEFAULT_DEPTH, MAX_DEPTH, MIN_DEPTH, depth_supported};
 
 const ELECTION_ID: u32 = 2026;
 const PROOF_DIR: &str = "proofs";
 const BALLOT_DIR: &str = "proofs/ballots";
 
+/// Usage: `cargo run --release [-- <tree depth>]` (default 3, i.e. 8 voters).
 fn main() {
-    println!("== Registration ==");
+    let depth: usize = match std::env::args().nth(1) {
+        Some(a) => a.parse().ok().filter(|&d| depth_supported(d)).unwrap_or_else(|| {
+            eprintln!("tree depth must be an integer in {MIN_DEPTH}..={MAX_DEPTH}");
+            std::process::exit(2)
+        }),
+        None => DEFAULT_DEPTH,
+    };
+    let num_voters = 1usize << depth;
+    let num_cols = num_cols(depth);
+
+    println!("== Registration (tree depth {depth}) ==");
     let registrar = Registrar::new();
-    let (voters, tree, signed) = registrar.register(ELECTION_ID);
+    let (voters, tree, signed) = registrar.register_with_depth(ELECTION_ID, depth);
     for v in &voters {
         println!("  leaf[{}] = {}", v.index, digest_hex(&tree.leaf(v.index)));
     }
@@ -26,7 +37,7 @@ fn main() {
     let mut ballot_box =
         BallotBox::new(signed.clone(), &registrar.verifying_key()).expect("root signature valid");
 
-    println!("\n== Voting ({NUM_LEAVES} voters, trace {TRACE_ROWS}x{NUM_COLS}) ==");
+    println!("\n== Voting ({num_voters} voters, trace {TRACE_ROWS}x{num_cols}) ==");
     let mut ballots = Vec::new();
     let mut saved = Vec::new();
     for v in &voters {
@@ -82,7 +93,7 @@ fn main() {
     }
 }
 
-/// Recursive 8 -> 1 aggregation plus each voter's receipt self-check.
+/// Recursive `2^depth` -> 1 aggregation plus each voter's receipt self-check.
 #[cfg(feature = "aggregation")]
 fn aggregate_demo(
     ballot_box: &voter_stark::ballot::BallotBox,
@@ -93,7 +104,8 @@ fn aggregate_demo(
     use voter_stark::hash::nullifier;
     use voter_stark::receipts::verify_receipt;
 
-    println!("\n== Recursive aggregation ({NUM_LEAVES} proofs -> 1) ==");
+    let depth = signed.depth();
+    println!("\n== Recursive aggregation ({} proofs -> 1) ==", 1usize << depth);
     let t = Instant::now();
     let bundle = aggregate(ballot_box.accepted(), signed).expect("aggregation failed");
     let bytes = serialize_agg(&bundle.proof);
@@ -114,7 +126,7 @@ fn aggregate_demo(
     println!("  saved {path}");
     println!("  receipt root = {} | tally {:?}", digest_hex(&st.receipt_root), st.tally);
     let t = Instant::now();
-    let verifier = AggregateVerifier::derive().expect("verifier key");
+    let verifier = AggregateVerifier::derive_for(depth).expect("verifier key");
     println!("  auditor derives verifier key: {} ms", t.elapsed().as_millis());
     let t = Instant::now();
     let result = verifier.verify(&bundle.proof, st);

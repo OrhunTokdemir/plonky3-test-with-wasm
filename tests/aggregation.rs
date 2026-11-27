@@ -322,3 +322,50 @@ fn verifier_key_does_not_depend_on_template() {
     let key = AggregateVerifier::from_template(&template).unwrap();
     assert_eq!(key.verify(&f.bundle.proof, &f.bundle.statement), Ok(()));
 }
+
+/// Full pipeline at a non-default depth: register `2^depth` voters, prove, aggregate,
+/// verify with an independently derived key, and check every receipt.
+fn aggregate_at_depth(depth: usize) {
+    use voter_stark::receipts::path_u32s;
+    let _g = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+    let reg = Registrar::new();
+    let (voters, tree, signed) = reg.register_with_depth(EID, depth);
+    let mut bb = BallotBox::new(signed.clone(), &reg.verifying_key()).unwrap();
+    for v in &voters {
+        bb.submit(&cast_ballot(v, &tree, &signed, v.index as u32 % 3).unwrap())
+            .unwrap();
+    }
+    let t = std::time::Instant::now();
+    let bundle = aggregate(bb.accepted(), &signed).expect("honest aggregate");
+    eprintln!("depth {depth}: aggregated {} ballots in {:?}", voters.len(), t.elapsed());
+    assert_eq!(bundle.statement.tally, bb.tally);
+    assert_eq!(bundle.statement.tally.iter().sum::<u32>() as usize, 1 << depth);
+    let verifier = AggregateVerifier::derive_for(depth).expect("verifier key");
+    assert_eq!(verifier.verify(&bundle.proof, &bundle.statement), Ok(()));
+    // A key for another depth does not accept it.
+    let other = AggregateVerifier::derive_for(if depth == 1 { 2 } else { depth - 1 }).unwrap();
+    assert!(other.verify(&bundle.proof, &bundle.statement).is_err());
+    for v in &voters {
+        let nf = nullifier(&v.secret, EID);
+        let path = bundle.receipts.path(bundle.receipts.index_of(&nf).unwrap());
+        assert_eq!(encode_path(&path).len(), path_u32s(depth));
+        assert!(verify_receipt(&nf, v.index as u32 % 3, &path, &bundle.statement.receipt_root));
+    }
+    // Ballot count must match the signed depth.
+    assert!(matches!(
+        aggregate(&bb.accepted()[..1 << (depth - 1)], &signed),
+        Err(AggregateError::WrongCount(_))
+    ));
+}
+
+#[test]
+#[ignore = "slow: run with --ignored"]
+fn aggregate_depth_1() {
+    aggregate_at_depth(1);
+}
+
+#[test]
+#[ignore = "slow (~2x the default aggregate, ~4.6 GB): run with --ignored"]
+fn aggregate_depth_4() {
+    aggregate_at_depth(4);
+}

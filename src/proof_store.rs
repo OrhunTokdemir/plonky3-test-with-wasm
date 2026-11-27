@@ -21,15 +21,17 @@ use crate::hash::{Digest, F};
 use crate::registry::SignedRoot;
 use crate::stark::{deserialize, serialize};
 
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 const MAGIC: &[u8; 4] = b"VSTK";
 
 #[derive(Serialize, Deserialize)]
 pub struct ProofFile {
     pub version: u32,
     pub election_id: u32,
+    /// Voter-tree depth, signed together with the root.
+    pub depth: u32,
     pub root: [u32; 8],
-    /// ML-DSA-65 encoded signature over `(election_id, root)`.
+    /// ML-DSA-65 encoded signature over `(election_id, depth, root)`.
     pub root_signature: Vec<u8>,
     pub nullifier: [u32; 8],
     pub vote: u32,
@@ -43,6 +45,7 @@ impl ProofFile {
         Ok(Self {
             version: FORMAT_VERSION,
             election_id: signed.election_id,
+            depth: signed.depth,
             root: to_u32s(&signed.root),
             root_signature: signed.signature.encode().to_vec(),
             nullifier: to_u32s(&ballot.nullifier),
@@ -56,6 +59,7 @@ impl ProofFile {
             .map_err(|_| BallotError::BadRootSignature)?;
         Ok(SignedRoot {
             election_id: self.election_id,
+            depth: self.depth,
             root: from_u32s(&self.root).ok_or(BallotError::MalformedProof)?,
             signature,
         })

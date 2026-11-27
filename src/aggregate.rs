@@ -1,4 +1,7 @@
-//! Recursive aggregation: one proof that all `NUM_BALLOTS` ballot STARKs verify.
+//! Recursive aggregation: one proof that all `2^depth` ballot STARKs of an election verify.
+//!
+//! The batch size equals the voter-tree size (`depth` in `MIN_DEPTH..=MAX_DEPTH`, signed with the
+//! root), so each depth has its own circuit and verifier key ([`AggregateVerifier::derive_for`]).
 //!
 //! The aggregate is a Plonky3-recursion circuit that runs the `VoterAir` STARK verifier once
 //! per ballot, then computes, from the ballots' public values:
@@ -6,7 +9,7 @@
 //! - equality of every ballot's eligibility root and election id,
 //! - pairwise distinct nullifiers (no double vote inside the batch),
 //! - the tally,
-//! - `receipt_root`: a depth-3 Poseidon2 Merkle root over `receipt_leaf(nullifier_i, vote_i)`.
+//! - `receipt_root`: a depth-`depth` Poseidon2 Merkle root over `receipt_leaf(nullifier_i, vote_i)`.
 //!
 //! Only [`AggregateStatement`] is public. A voter who holds their receipt path
 //! ([`crate::receipts`]) checks their own `(nullifier, vote)` against `receipt_root`.
@@ -59,11 +62,12 @@ use crate::receipts::Receipts;
 use crate::registry::{SignedRoot, random_secret};
 use crate::stark::{
     Challenge, ChallengeMmcs, Challenger as LeafChallenger, Config, Pcs as LeafPcs, Proof, config,
-    deserialize, fri_params, hiding_mmcs, plain_mmcs, prove_eligibility, verify_eligibility,
+    deserialize, fri_params, hiding_mmcs, plain_mmcs, prove_eligibility, verify_eligibility_at,
 };
-use crate::tree::{DEPTH, MerkleTree, NUM_LEAVES};
+use crate::tree::{DEFAULT_DEPTH, MerkleTree, NUM_LEAVES, depth_for_leaves, depth_supported};
 
-/// Ballots per aggregate: one per voter slot, so the receipt tree has the voter tree's shape.
+/// Ballots per aggregate at the default depth. In general an aggregate takes one ballot per voter
+/// slot (`2^depth`), so the receipt tree has the voter tree's shape.
 pub const NUM_BALLOTS: usize = NUM_LEAVES;
 /// Extension degree of the recursion circuit (same as the STARK challenge field).
 const D: usize = 4;
@@ -87,11 +91,20 @@ pub struct AggregateStatement {
 }
 
 impl AggregateStatement {
-    /// What an honest aggregate of `entries` (in ballot order) must publish.
+    /// What an honest default-depth aggregate of `entries` (in ballot order) must publish.
     pub fn compute(
         eligibility_root: &Digest,
         election_id: u32,
         entries: &[(Digest, u32); NUM_BALLOTS],
+    ) -> Self {
+        Self::compute_entries(eligibility_root, election_id, entries)
+    }
+
+    /// What an honest aggregate of `entries` (in ballot order, `2^depth` of them) must publish.
+    pub fn compute_entries(
+        eligibility_root: &Digest,
+        election_id: u32,
+        entries: &[(Digest, u32)],
     ) -> Self {
         let mut tally = [0; NUM_CANDIDATES as usize];
         for &(_, vote) in entries {
@@ -138,6 +151,7 @@ impl AggregateStatement {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AggregateError {
+    /// The ballot count is not `2^depth` for a supported depth (or not the signed depth).
     WrongCount(usize),
     MalformedProof(usize),
     InvalidChild(usize, String),
@@ -525,22 +539,25 @@ fn perm_digest(
     Ok(digest)
 }
 
-/// Build the 8-to-1 circuit. Its shape depends only on the shape of `template`, never on its
-/// values, so any `VoterAir` proof under [`Config`] yields the same circuit.
+/// Build the `2^depth`-to-1 circuit. Its shape depends only on `depth` and the shape of
+/// `template` (a depth-`depth` proof), never on its values, so any such `VoterAir` proof under
+/// [`Config`] yields the same circuit.
 fn build_circuit(
     cfg: &Config,
     backend: &Backend,
     template: &Proof,
+    depth: usize,
 ) -> Result<AggCircuit, AggregateError> {
-    let air = VoterAir::default();
+    let num_ballots = 1usize << depth;
+    let air = VoterAir::new(depth);
     let mut b = CircuitBuilder::<Challenge>::new();
     PcsRecursionBackend::<Config, VoterAir, D>::prepare_circuit(backend, cfg, &mut b)
         .map_err(circuit_err)?;
 
     // 1. Verify every child and read its public values as base-field targets.
-    let mut slots = Vec::with_capacity(NUM_BALLOTS);
-    let mut pvs: Vec<Vec<ExprId>> = Vec::with_capacity(NUM_BALLOTS);
-    for _ in 0..NUM_BALLOTS {
+    let mut slots = Vec::with_capacity(num_ballots);
+    let mut pvs: Vec<Vec<ExprId>> = Vec::with_capacity(num_ballots);
+    for _ in 0..num_ballots {
         let inputs =
             ChildInputs::try_allocate(&mut b, template, None, pv::LEN).map_err(circuit_err)?;
         let op_ids = verify_p3_uni_proof_circuit::<
@@ -584,8 +601,8 @@ fn build_circuit(
     // 3. Receipt leaves; the nullifier limbs double as input to the distinctness check.
     let zero = b.define_const(Challenge::ZERO);
     let domain = b.define_const(Challenge::from_u32(DOMAIN_RECEIPT));
-    let mut nf_limbs = Vec::with_capacity(NUM_BALLOTS);
-    let mut level = Vec::with_capacity(NUM_BALLOTS);
+    let mut nf_limbs = Vec::with_capacity(num_ballots);
+    let mut level = Vec::with_capacity(num_ballots);
     for child in &pvs {
         let nf = limbs(&mut b, &child[pv::NULLIFIER..pv::NULLIFIER + DIGEST])?;
         let tail = limbs(&mut b, &[child[pv::VOTE], domain, zero, zero])?;
@@ -600,8 +617,8 @@ fn build_circuit(
         F::from_bool(i == 1)
     }));
     let one = b.define_const(Challenge::ONE);
-    for i in 0..NUM_BALLOTS {
-        for j in i + 1..NUM_BALLOTS {
+    for i in 0..num_ballots {
+        for j in i + 1..num_ballots {
             let d0 = b.sub(nf_limbs[i][0], nf_limbs[j][0]);
             let d1 = b.sub(nf_limbs[i][1], nf_limbs[j][1]);
             let wd1 = b.mul(w, d1);
@@ -613,7 +630,7 @@ fn build_circuit(
     }
 
     // 5. Receipt root: same pairing as `MerkleTree::new`.
-    for _ in 0..DEPTH {
+    for _ in 0..depth {
         let mut next = Vec::with_capacity(level.len() / 2);
         for pair in level.chunks(2) {
             let l = limbs(&mut b, &pair[0])?;
@@ -709,8 +726,11 @@ pub struct AggregateBundle {
 
 /// Aggregator side: native pre-checks, then [`aggregate_unchecked`].
 ///
-/// `ballots` must be exactly `NUM_BALLOTS` ballots for the election in `signed`.
+/// `ballots` must be exactly `2^signed.depth` ballots for the election in `signed`.
 pub fn aggregate(ballots: &[Ballot], signed: &SignedRoot) -> Result<AggregateBundle, AggregateError> {
+    if ballots.len() != 1usize << signed.depth.min(31) {
+        return Err(AggregateError::WrongCount(ballots.len()));
+    }
     aggregate_for_root(ballots, &signed.root, signed.election_id)
 }
 
@@ -722,10 +742,9 @@ pub fn aggregate_for_root(
     root: &Digest,
     election_id: u32,
 ) -> Result<AggregateBundle, AggregateError> {
-    if ballots.len() != NUM_BALLOTS {
-        return Err(AggregateError::WrongCount(ballots.len()));
-    }
-    let mut children = Vec::with_capacity(NUM_BALLOTS);
+    let depth =
+        depth_for_leaves(ballots.len()).ok_or(AggregateError::WrongCount(ballots.len()))?;
+    let mut children = Vec::with_capacity(ballots.len());
     for (i, ballot) in ballots.iter().enumerate() {
         if let Some(j) = ballots[..i]
             .iter()
@@ -738,7 +757,8 @@ pub fn aggregate_for_root(
         }
         let proof = deserialize(&ballot.proof).ok_or(AggregateError::MalformedProof(i))?;
         let pis = public_values(root, &ballot.nullifier, election_id, ballot.vote);
-        verify_eligibility(&proof, &pis).map_err(|e| AggregateError::InvalidChild(i, e))?;
+        verify_eligibility_at(&proof, &pis, depth)
+            .map_err(|e| AggregateError::InvalidChild(i, e))?;
         children.push((proof, pis));
     }
     aggregate_unchecked(&children)
@@ -751,12 +771,12 @@ pub fn aggregate_for_root(
 pub fn aggregate_unchecked(
     children: &[(Proof, Vec<F>)],
 ) -> Result<AggregateBundle, AggregateError> {
-    if children.len() != NUM_BALLOTS {
-        return Err(AggregateError::WrongCount(children.len()));
-    }
+    let depth =
+        depth_for_leaves(children.len()).ok_or(AggregateError::WrongCount(children.len()))?;
     let cfg = config();
     let backend = backend();
-    let agg = build_circuit(&cfg, &backend, &children[0].0)?;
+    let agg = build_circuit(&cfg, &backend, &children[0].0, depth)?;
+    let air = VoterAir::new(depth);
 
     let mut public = Vec::new();
     let mut private = Vec::new();
@@ -776,7 +796,7 @@ pub fn aggregate_unchecked(
         for (i, (slot, (proof, pis))) in agg.slots.iter().zip(children).enumerate() {
             let input = RecursionInput::UniStark {
                 proof,
-                air: &VoterAir::default(),
+                air: &air,
                 public_inputs: pis.clone(),
                 preprocessed_commit: None,
             };
@@ -792,18 +812,20 @@ pub fn aggregate_unchecked(
         runner.run().map_err(circuit_err)?
     };
 
-    let entries: [(Digest, u32); NUM_BALLOTS] = core::array::from_fn(|i| {
-        let pis = &children[i].1;
-        let nf: Digest = pis[pv::NULLIFIER..pv::NULLIFIER + DIGEST]
-            .try_into()
-            .unwrap();
-        (nf, pis[pv::VOTE].as_canonical_u32())
-    });
+    let entries: Vec<(Digest, u32)> = children
+        .iter()
+        .map(|(_, pis)| {
+            let nf: Digest = pis[pv::NULLIFIER..pv::NULLIFIER + DIGEST]
+                .try_into()
+                .unwrap();
+            (nf, pis[pv::VOTE].as_canonical_u32())
+        })
+        .collect();
     let root: Digest = children[0].1[pv::ROOT..pv::ROOT + DIGEST]
         .try_into()
         .unwrap();
     let election_id = children[0].1[pv::ELECTION_ID].as_canonical_u32();
-    let statement = AggregateStatement::compute(&root, election_id, &entries);
+    let statement = AggregateStatement::compute_entries(&root, election_id, &entries);
 
     let proof = prepare(&agg, &backend)?
         .prove(&traces)
@@ -819,18 +841,29 @@ pub fn aggregate_unchecked(
 pub struct AggregateVerifier(CircuitVerifier<AggConfig>);
 
 impl AggregateVerifier {
-    /// Rebuild the key from scratch. Proves one throwaway ballot (random voter, random tree)
-    /// only to learn the child proof shape; the result does not depend on it.
+    /// Key for the default depth. See [`AggregateVerifier::derive_for`].
     pub fn derive() -> Result<Self, AggregateError> {
+        Self::derive_for(DEFAULT_DEPTH)
+    }
+
+    /// Rebuild the key for `2^depth`-ballot aggregates from scratch. Proves one throwaway ballot
+    /// (random voter, random tree) only to learn the child proof shape; the result does not
+    /// depend on it.
+    pub fn derive_for(depth: usize) -> Result<Self, AggregateError> {
+        if !depth_supported(depth) {
+            return Err(AggregateError::WrongCount(1usize << depth.min(31)));
+        }
         let secret = random_secret();
-        let leaves: [Digest; NUM_LEAVES] = core::array::from_fn(|i| {
-            if i == 0 {
-                hash_leaf(&secret)
-            } else {
-                hash_leaf(&random_secret())
-            }
-        });
-        let tree = MerkleTree::new(leaves);
+        let leaves: Vec<Digest> = (0..1usize << depth)
+            .map(|i| {
+                if i == 0 {
+                    hash_leaf(&secret)
+                } else {
+                    hash_leaf(&random_secret())
+                }
+            })
+            .collect();
+        let tree = MerkleTree::new(&leaves);
         let witness = Witness {
             secret,
             path: tree.path(0),
@@ -838,12 +871,21 @@ impl AggregateVerifier {
         };
         let pis = public_values(&tree.root(), &nullifier(&secret, 0), 0, 0);
         let template = prove_eligibility(&witness, &pis).map_err(AggregateError::Prove)?;
-        Self::from_template(&template)
+        Self::from_template_at(&template, depth)
     }
 
+    /// Key for the default depth from any default-depth eligibility proof.
     pub fn from_template(template: &Proof) -> Result<Self, AggregateError> {
+        Self::from_template_at(template, DEFAULT_DEPTH)
+    }
+
+    /// Key for `2^depth`-ballot aggregates from any depth-`depth` eligibility proof.
+    pub fn from_template_at(template: &Proof, depth: usize) -> Result<Self, AggregateError> {
+        if !depth_supported(depth) {
+            return Err(AggregateError::WrongCount(1usize << depth.min(31)));
+        }
         let backend = backend();
-        let agg = build_circuit(&config(), &backend, template)?;
+        let agg = build_circuit(&config(), &backend, template, depth)?;
         Ok(Self(prepare(&agg, &backend)?.verifier()))
     }
 
