@@ -35,12 +35,33 @@ browser integration.
   (`path_u32s(depth) = 9·depth` u32s; the depth follows from the length).
 - `src/hash.rs`: native Poseidon2. Every hash is one width-16 permutation truncated to 8.
 - `src/bin/aggregator.rs`: JSON stdin→stdout service run by the web job queue
-  (`web/app/api/aggregate/jobs.ts`). Prints `stage: …` progress lines on stderr.
-- `wasm/src/lib.rs`: wasm-bindgen API (`Election::new(depth)`, `prove_ballot(…, depth, …)`,
-  `verify_receipt`, `min_depth`/`max_depth`/`default_depth`).
-- `web/public/worker.js`: worker commands `ping`, `setup`, `prove`, `submit`, `tally`,
-  `checkReceipt`.
-- `web/app/page.tsx`: benchmark UI (tree depth, Sequential, Parallel, background Aggregate job).
+  (`web/app/api/aggregate/jobs.ts`). Prints `stage: …` progress lines on stderr. Optional request
+  flags for the attack UI: `skipPrechecks` (no native child verification: `aggregate_unchecked`
+  under `catch_unwind`, so the recursive circuit alone must reject a bad batch) and
+  `aggregateAttacks` (after the honest verify, verify flipped-byte proofs and edited statements;
+  the response gets `attacks[{ name, rejected, detail }]`).
+- `wasm/src/lib.rs`: wasm-bindgen API (`Election::new(depth)`, `leaves()`, `submit`,
+  `check_proof` (ballot-box checks minus the nullifier set, records nothing),
+  `prove_ballot(…, depth, …)`, `verify_receipt`, `min_depth`/`max_depth`/`default_depth`).
+- `web/public/worker.js`: worker commands `ping`, `setup`, `prove`, `submit`, `checkProof`, `tally`,
+  `checkReceipt` (replies `found`; never put a result in the reply's `ok` field, which is the
+  protocol status).
+- `web/app/page.tsx`: tabs **1 Setup · 2 Ballots · 3 Aggregation · 4 Reports**, a "Run all" button
+  and one shared console docked at the bottom. Plain tables; color only for ✓/✗. Pieces:
+  - `web/app/lib/stages.ts`: one `Session` (coordinator worker holding the wasm `Election` for the
+    whole session, accepted ballots, cached foreign elections). Independent actions:
+    `createElection`, `proveAll`, `benchmark`, `ballotAttack`, `aggregate`/`followAggregate`/`loadJob`
+    (background job, polling with retries), `batchAttack`, `checkReceipts`, `receiptAttack`.
+    `action()` runs one at a time and logs failures. State is `AppState` (`lib/types.ts`).
+  - `web/app/lib/attacks.ts`: attack catalog (ballot, batch and receipt attacks; aggregate attacks
+    come from the aggregator). Every attack must be rejected; an accepted one is shown as a
+    vulnerability.
+  - `web/app/lib/workers.ts`: `call()` (rejects on worker crash/termination), `fetchJson`, `step()`.
+  - `web/app/lib/report.ts`: report schema `voter-stark-report/v1`, HTML report (self-contained,
+    embeds its JSON for re-import), history (localStorage), import, comparison rows.
+  - `web/app/lib/xlsx.ts`: dependency-free `.xlsx` writer (stored zip + SpreadsheetML).
+  - `web/app/components/*`: `SetupTab`, `BallotsTab`, `AggregationTab`, `ReportsTab`,
+    `ConsolePanel`, `AttacksTable`, `HistoryCard`, `ServerCard` (`ServerLine`), `ui.tsx`.
 - `tests/negative.rs`: 15 ballot tests (default depth). `tests/depth.rs`: 5 runtime-depth tests.
   `tests/aggregation.rs`: 12 aggregation tests (they share one aggregate and serialize heavy
   work through a mutex), plus `--ignored` slow ones at depths 1 and 4.
@@ -96,15 +117,25 @@ Always build and test with `--release`; recursion is unusably slow in debug.
     `{ root, rootSignature, electionId, depth, ballots: [{ nullifier, vote, proof }; 2^depth] }`
     returns `202 { ok, jobId, status, stage }` immediately.
   - `GET /api/aggregate/<jobId>` returns
-    `{ ok, id, depth, ballots, status: queued|running|done|error, stage, elapsedMs, result?, error? }`.
-  - `result` is the aggregator's output: `{ ok, depth, aggregateMs, deriveMs, verifyMs, verify,
-    proofBytes, proofFile, ballotDir, ballotFiles[n], statement[20], receipts[n][9·depth] }`
+    `{ ok, id, depth, ballots, status: queued|running|done|error, stage, stages[{name, at}], log[{at, line}],
+    elapsedMs, result?, error? }` (`log` = last 200 aggregator stderr lines).
+  - Optional POST fields `skipPrechecks` and `aggregateAttacks` are passed through to the aggregator.
+  - `GET /api/info` returns the server's CPU model, cores, RAM, OS, Node, aggregator build time and git commit.
+  - `result` is the aggregator's output: `{ ok, depth, aggregateMs, deriveMs, verifyMs, peakRssKb?, verify,
+    proofBytes, proofFile, ballotDir, ballotFiles[n], statement[20], receipts[n][9·depth], attacks? }`
     with `n = 2^depth`.
   - Jobs run one at a time (memory). State is in memory on `globalThis`; finished jobs are also
     written to `proofs/jobs/<jobId>.json`.
+  - The page retries a failed poll up to 10 times (not on 404), offers "Resume job" after a
+    failure, and can load any job by id. Never let one failed poll abort a multi-minute run.
+- Reports: HTML, Excel and JSON downloads built client-side from the run state. Device info is
+  only what the user types into "Device notes"; the privacy toggle strips notes and server info.
+  History keeps the last 20 reports in localStorage (without logs). Reports include setup (root,
+  leaves), the benchmark table and every attack row (`attacks[]`); the schema stays
+  `voter-stark-report/v1` (new fields are optional, so older reports still import).
   The aggregate goes to `proofs/aggregate-<receipt-root>.bin`, each ballot to
   `proofs/ballots/<nullifier>.bin` (`proof_store` format, with the root signature embedded).
-- The job runner strips `LD_PRELOAD` before spawning the native binary. Editor extensions inject Node
+- The job runner (and `/api/info`'s `git` call) strips `LD_PRELOAD` before spawning children. Editor extensions inject Node
   addons that crash it.
 - `web/public/pkg/` is generated; never edit it by hand.
 

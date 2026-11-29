@@ -60,7 +60,7 @@ a background job and the page polls the job's stage; results are also kept in
 | `tests/depth.rs` | Runtime tree depth: every depth proves/verifies, depth bound to the signature (5) |
 | `tests/aggregation.rs` | Aggregation and receipt tests (12, plus 2 slow `--ignored` ones at depths 1 and 4) |
 | `wasm/` | wasm-bindgen wrapper (`Election`, `prove_ballot`, `verify_receipt`), built without `aggregation` |
-| `web/` | Next.js benchmark UI (tree-depth input), Web Workers (`public/worker.js`), background aggregation job API |
+| `web/` | Next.js benchmark UI (tree-depth control, live progress and consoles, test reports), Web Workers (`public/worker.js`), background aggregation job API |
 
 ### Public statements
 
@@ -108,6 +108,41 @@ The page runs:
 On by default. It pulls in Plonky3-recursion (pinned git rev `3a69ba6`) and the
 `aggregator` binary. `wasm/` depends on `voter_stark` with `default-features = false`, so no
 recursion code reaches the browser build.
+
+## Web UI and test reports
+
+`cd web && npm run dev`. The page has four tabs, each with its own buttons and plain tables, plus
+one console at the bottom that shows every stage (filterable by stage, including the native
+aggregator's own output). **Run all** runs tabs 1–3 in one go.
+
+1. **Setup**: pick the tree depth (1–5) and create the election: Merkle root, ML-DSA-65 signature
+   and every voter's leaf.
+2. **Ballots**: prove and verify all ballots on N browser workers. The table shows voter, vote,
+   worker, prove ms, verify ms, proof size and result. A separate **Benchmark 1 vs N workers**
+   button measures the speed-up in throwaway elections.
+3. **Aggregation**: start the native recursive aggregation as a background job; it shows a server
+   stage table, the result (proof size, times, peak RAM, statement, tally) and every voter's receipt
+   check.
+4. **Reports**: downloads, history and comparison, and all attack results.
+
+**Opt-in attacks** try to sneak in false or tampered data; each adds a row with the expected and the
+actual result:
+- ballot attacks: tampered or truncated proof, claim another vote, out-of-range vote, forged or
+  non-canonical nullifier, voter not in the tree, ballot from another election or tree depth,
+  replay, double vote;
+- batch attacks: send a bad batch to the aggregator, optionally with the native pre-checks skipped,
+  so the recursive circuit alone has to reject it;
+- aggregate attacks: verify forged aggregates (flipped bytes, edited tally, roots or election id);
+- receipt attacks: wrong vote, corrupted path, another voter's path.
+
+Every attack must be rejected; an accepted one is flagged as a vulnerability.
+
+The **Reports** tab downloads the current session (or a past server job loaded by id) as a
+self-contained **HTML** page (print it to PDF), an **Excel** workbook (Summary, Setup, Proving, Ballots,
+Pipeline, Benchmark, Attacks, Aggregation stages, Receipts, Comparison, Log) or **JSON**. Optional free-text "device
+notes" and the server's CPU/RAM go into the report unless the privacy toggle is off. Runs are kept
+in the browser's history (last 20); select several, or import older `.json`/`.html` reports, to
+compare them side by side.
 
 ## Measured numbers
 

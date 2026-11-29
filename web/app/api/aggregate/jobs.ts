@@ -17,6 +17,7 @@ import path from "node:path";
 export const REPO = path.resolve(process.cwd(), "..");
 export const BIN = path.join(REPO, "target", "release", process.platform === "win32" ? "aggregator.exe" : "aggregator");
 const JOB_DIR = path.join(REPO, "proofs", "jobs");
+const LOG_LINES = 200;
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type JobStatus = "queued" | "running" | "done" | "error";
@@ -27,6 +28,10 @@ export type Job = {
   status: JobStatus;
   /** Last `stage: …` line the aggregator printed (or a queue/position note). */
   stage: string;
+  /** Every stage with its start time (ms since epoch), for per-stage durations. */
+  stages: { name: string; at: number }[];
+  /** Last `LOG_LINES` stderr lines of the aggregator, `{ at, line }`. */
+  log: { at: number; line: string }[];
   createdAt: number;
   startedAt?: number;
   finishedAt?: number;
@@ -40,7 +45,9 @@ const store: Store = (g.__aggregateJobs ??= { jobs: new Map(), bodies: new Map()
 
 /** Queue an aggregation request (already validated) and return its job. */
 export function startJob(body: string, depth: number, ballots: number): Job {
-  const job: Job = { id: randomUUID(), depth, ballots, status: "queued", stage: "queued", createdAt: Date.now() };
+  const job: Job = {
+    id: randomUUID(), depth, ballots, status: "queued", stage: "queued", stages: [], log: [], createdAt: Date.now(),
+  };
   store.jobs.set(job.id, job);
   store.bodies.set(job.id, body);
   store.queue.push(job.id);
@@ -99,7 +106,7 @@ function run(job: Job, body: string): Promise<void> {
   }
   job.status = "running";
   job.startedAt = Date.now();
-  job.stage = "starting aggregator";
+  setStage(job, "starting aggregator");
   return new Promise((resolve, reject) => {
     // Dev tooling (e.g. editor extensions) can LD_PRELOAD Node addons into the dev server;
     // they must not leak into the native binary, which would fail to load them.
@@ -114,9 +121,13 @@ function run(job: Job, body: string): Promise<void> {
       partial += d;
       const lines = partial.split("\n");
       partial = lines.pop() ?? "";
-      for (const line of lines) {
+      for (const raw of lines) {
+        const line = raw.trimEnd();
+        if (!line) continue;
+        job.log.push({ at: Date.now(), line });
+        if (job.log.length > LOG_LINES) job.log.splice(0, job.log.length - LOG_LINES);
         const m = /^stage: (.*)$/.exec(line.trim());
-        if (m) job.stage = m[1];
+        if (m) setStage(job, m[1]);
       }
     });
     child.on("error", reject);
@@ -125,7 +136,7 @@ function run(job: Job, body: string): Promise<void> {
         const out = JSON.parse(stdout);
         if (out.ok) {
           job.status = "done";
-          job.stage = "done";
+          setStage(job, "done");
           job.result = out;
         } else {
           job.status = "error";
@@ -139,6 +150,11 @@ function run(job: Job, body: string): Promise<void> {
     });
     child.stdin.end(body);
   });
+}
+
+function setStage(job: Job, name: string) {
+  job.stage = name;
+  job.stages.push({ name, at: Date.now() });
 }
 
 async function persist(job: Job) {

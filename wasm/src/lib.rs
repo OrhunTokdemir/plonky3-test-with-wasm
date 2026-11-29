@@ -10,7 +10,7 @@ use voter_stark::ballot::{Ballot, BallotBox};
 use voter_stark::hash::{DIGEST, Digest, F, hash_leaf, nullifier};
 use voter_stark::receipts::{decode_path, verify_receipt as check_receipt};
 use voter_stark::registry::{Registrar, SignedRoot, Voter};
-use voter_stark::stark::{prove_eligibility, serialize};
+use voter_stark::stark::{deserialize, prove_eligibility, serialize, verify_eligibility_at};
 use voter_stark::tree::{DEFAULT_DEPTH, MAX_DEPTH, MIN_DEPTH, MerkleTree, depth_supported};
 use wasm_bindgen::prelude::*;
 
@@ -49,6 +49,14 @@ impl Election {
             .collect()
     }
 
+    /// Merkle leaves `H(secret)` of all voters, flattened (2^depth x DIGEST). Public data.
+    pub fn leaves(&self) -> Vec<u32> {
+        self.voters
+            .iter()
+            .flat_map(|v| hash_leaf(&v.secret).map(|x| x.as_canonical_u32()))
+            .collect()
+    }
+
     pub fn election_id(&self) -> u32 {
         self.signed.election_id
     }
@@ -77,6 +85,24 @@ impl Election {
             proof: proof.to_vec(),
         };
         Ok(format!("{:?}", self.ballot_box.submit(&ballot)))
+    }
+
+    /// The ballot box's checks except the spent-nullifier set: vote range, proof bytes and the
+    /// STARK against this election's signed (root, election id, depth). Records nothing.
+    /// Used by the attack UI so a voter who already voted does not mask the proof check.
+    pub fn check_proof(&self, nullifier: &[u32], vote: u32, proof: &[u8]) -> Result<String, JsError> {
+        let nf = to_digest(nullifier)?;
+        if vote >= NUM_CANDIDATES {
+            return Ok("Err(InvalidVote)".into());
+        }
+        let Some(proof) = deserialize(proof) else {
+            return Ok("Err(MalformedProof)".into());
+        };
+        let pis = public_values(&self.signed.root, &nf, self.signed.election_id, vote);
+        Ok(match verify_eligibility_at(&proof, &pis, self.signed.depth()) {
+            Ok(()) => "Ok(())".into(),
+            Err(e) => format!("Err(InvalidProof({e:?}))"),
+        })
     }
 
     pub fn tally(&self) -> Vec<u32> {

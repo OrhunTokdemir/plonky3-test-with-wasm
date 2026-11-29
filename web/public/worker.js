@@ -20,7 +20,7 @@ self.onmessage = async ({ data: msg }) => {
         election?.free();
         election = new Election(msg.depth);
         out = {
-          secrets: election.secrets(), electionId: election.election_id(), depth: election.depth(),
+          secrets: election.secrets(), leaves: election.leaves(), electionId: election.election_id(), depth: election.depth(),
           root: Array.from(election.root()), rootSignature: Array.from(election.root_signature()),
         };
         break;
@@ -34,11 +34,14 @@ self.onmessage = async ({ data: msg }) => {
       case "submit":
         out = { result: election.submit(msg.nullifier, msg.vote, msg.proof) };
         break;
+      case "checkProof":
+        out = { result: election.check_proof(msg.nullifier, msg.vote, msg.proof) };
+        break;
       case "tally":
         out = { tally: Array.from(election.tally()) };
         break;
       case "checkReceipt":
-        out = { ok: verify_receipt(msg.nullifier, msg.vote, msg.path, msg.receiptRoot) };
+        out = { found: verify_receipt(msg.nullifier, msg.vote, msg.path, msg.receiptRoot) };
         break;
       default:
         throw new Error(`unknown cmd ${msg.cmd}`);

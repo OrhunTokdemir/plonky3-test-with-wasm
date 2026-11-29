@@ -9,7 +9,7 @@ export const runtime = "nodejs";
 export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const job = await getJob(id);
-  if (!job) return Response.json({ ok: false, error: "unknown job" }, { status: 404 });
+  if (!job) return Response.json({ ok: false, error: "unknown job" }, { status: 404, headers: { "cache-control": "no-store" } });
   const end = job.finishedAt ?? Date.now();
   return Response.json(
     { ok: true, ...job, elapsedMs: job.startedAt ? end - job.startedAt : 0 },

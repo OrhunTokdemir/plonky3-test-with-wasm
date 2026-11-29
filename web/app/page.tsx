@@ -1,385 +1,321 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AggregationTab } from "./components/AggregationTab";
+import { BallotsTab } from "./components/BallotsTab";
+import { ConsolePanel } from "./components/ConsolePanel";
+import { HistoryCard } from "./components/HistoryCard";
+import { ReportsTab } from "./components/ReportsTab";
+import { ServerLine } from "./components/ServerCard";
+import { SetupTab } from "./components/SetupTab";
+import { Spinner } from "./components/ui";
+import type { BallotAttack, BatchAttack, ReceiptAttack } from "./lib/attacks";
+import { shortHex } from "./lib/format";
+import { buildReport, HISTORY_MAX, loadHistory, saveHistory, type Report } from "./lib/report";
+import {
+  action, aggregate, ballotAttack, batchAttack, benchmark, cancel, checkReceipts, createElection, followAggregate, loadJob, log, newSession,
+  proveAll, receiptAttack, type Session,
+} from "./lib/stages";
+import { emptyState, type ServerInfo, type Stage } from "./lib/types";
+import { call, errText, fetchJson, spawn, terminate } from "./lib/workers";
 
-// All proving/verifying happens in browser Web Workers (public/worker.js) running the wasm.
-// Recursive aggregation runs natively in the background: Next.js only queues a job
-// (`POST /api/aggregate`) and the page polls its status (`GET /api/aggregate/<jobId>`).
+// Ballots are proven and verified in browser Web Workers (public/worker.js, wasm). Recursive
+// aggregation runs natively on the server as a background job; this page only queues and polls it.
 
-const NUM_CANDIDATES = 3;
-const POLL_MS = 2000;
-/** Rough peak RAM of the native aggregator per ballot (measured ~2.3 GB for 8). */
-const AGG_GB_PER_BALLOT = 0.3;
+const PREFS_KEY = "voter-stark-prefs-v2";
+type TabId = "setup" | "ballots" | "aggregation" | "reports";
+type Prefs = { depth: number; workers: number; pattern: string; deviceNotes: string; includePrivate: boolean; tab: TabId };
 
-type Reply = { ok: boolean; ms: number; error?: string; [k: string]: any };
-
-function spawn(): Worker {
-  return new Worker("/worker.js", { type: "module" });
-}
-
-let nextId = 0;
-function call(w: Worker, msg: object, transfer: Transferable[] = []): Promise<Reply> {
-  const id = nextId++;
-  return new Promise((resolve, reject) => {
-    const onMsg = (e: MessageEvent<Reply & { id: number }>) => {
-      if (e.data.id !== id) return;
-      w.removeEventListener("message", onMsg);
-      e.data.ok ? resolve(e.data) : reject(new Error(e.data.error));
-    };
-    w.addEventListener("message", onMsg);
-    w.postMessage({ id, ...msg }, transfer);
-  });
-}
-
-type Row = { voter: number; worker: number; vote: number; proveMs: number; verifyMs: number; kib: number; result: string };
-type Ballots = Record<number, { nullifier: Uint32Array; proof: Uint8Array; vote: number }>;
-type Phase = {
-  name: string;
-  threads: number;
-  depth: number;
-  numVoters: number;
-  setupMs: number;
-  wallMs: number;
-  rows: Row[];
-  attacks: [string, string][];
-  tally: number[];
-  ballots: Ballots;
-  electionId: number;
-  root: number[];
-  rootSignature: number[];
-};
-
-/**
- * Set up an election with a voter tree of `depth` levels (2^depth voters), prove every voter on
- * `threads` workers (job queue), and verify each ballot on the coordinator.
- */
-async function runPhase(name: string, threads: number, depth: number, coord: Worker, onUpdate: (p: Phase) => void): Promise<Phase> {
-  const provers = Array.from({ length: threads }, spawn);
-  await Promise.all(provers.map((w) => call(w, { cmd: "ping" }))); // wasm compiled before timing
-
-  const setup = await call(coord, { cmd: "setup", depth });
-  const { secrets, electionId, root, rootSignature } = setup;
-  const numVoters = 2 ** setup.depth;
-  const ballots: Ballots = {};
-  const phase: Phase = {
-    name, threads, depth: setup.depth, numVoters, setupMs: setup.ms, wallMs: 0, rows: [], attacks: [], tally: [], ballots, electionId, root, rootSignature,
-  };
-
-  let next = 0;
-  const t0 = performance.now();
-  await Promise.all(
-    provers.map(async (w, wi) => {
-      while (next < numVoters) {
-        const voter = next++;
-        const vote = voter % NUM_CANDIDATES;
-        const p = await call(w, { cmd: "prove", secrets, electionId, depth: setup.depth, index: voter, vote });
-        ballots[voter] = { nullifier: p.nullifier, proof: p.proof, vote };
-        const v = await call(coord, { cmd: "submit", nullifier: p.nullifier, vote, proof: p.proof });
-        phase.rows.push({ voter, worker: wi, vote, proveMs: p.ms, verifyMs: v.ms, kib: p.proof.length / 1024, result: v.result });
-        phase.wallMs = performance.now() - t0;
-        onUpdate({ ...phase, rows: [...phase.rows] });
-      }
-    }),
-  );
-  phase.wallMs = performance.now() - t0;
-
-  const b0 = ballots[0];
-  const replay = await call(coord, { cmd: "submit", ...b0 });
-  phase.attacks.push(["replay voter 0 ballot", replay.result]);
-  const again = await call(provers[0], { cmd: "prove", secrets, electionId, depth: setup.depth, index: 1, vote: 2 });
-  const dbl = await call(coord, { cmd: "submit", nullifier: again.nullifier, vote: 2, proof: again.proof });
-  phase.attacks.push(["voter 1 votes again (new proof)", dbl.result]);
-  phase.tally = (await call(coord, { cmd: "tally" })).tally;
-
-  provers.forEach((w) => w.terminate());
-  onUpdate({ ...phase });
-  return phase;
-}
-
-// Aggregate statement layout (see `agg_pv` in src/aggregate.rs).
-const RECEIPT_ROOT = 9;
-const TALLY = 17;
-
-type ReceiptRow = { voter: number; vote: number; ms: number; ok: boolean };
-type Agg = {
-  jobId: string;
-  depth: number;
-  numBallots: number;
-  waitMs: number;
-  aggregateMs: number;
-  kib: number;
-  proofFile: string;
-  ballotDir: string;
-  statement: number[];
-  ballotBoxTally: number[];
-  deriveMs: number;
-  verifyMs: number;
-  verify: string;
-  receipts: ReceiptRow[];
-  tamper?: boolean;
-};
-type JobProgress = { jobId: string; status: string; stage: string; elapsedMs: number };
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/**
- * Recursive aggregation is too heavy for wasm, so the 2^depth accepted ballots are handed to the
- * native Rust aggregator as a background job (`/api/aggregate` -> target/release/aggregator).
- * The page polls the job; once done, the result holds the statement plus each ballot's receipt
- * path, and each voter checks only their own (nullifier, vote) against the receipt root, in wasm.
- */
-async function runAggregate(phase: Phase, onProgress: (p: JobProgress) => void, onUpdate: (a: Agg) => void): Promise<Agg> {
-  const ballots = Array.from({ length: phase.numVoters }, (_, voter) => {
-    const b = phase.ballots[voter];
-    return { nullifier: Array.from(b.nullifier), vote: b.vote, proof: Array.from(b.proof) };
-  });
-  const t0 = performance.now();
-  const res = await fetch("/api/aggregate", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ root: phase.root, rootSignature: phase.rootSignature, electionId: phase.electionId, depth: phase.depth, ballots }),
-  });
-  const started = await res.json();
-  if (!started.ok) throw new Error(`aggregation job: ${started.error}`);
-  const jobId: string = started.jobId;
-  onProgress({ jobId, status: started.status, stage: started.stage, elapsedMs: 0 });
-
-  let out: any;
-  for (;;) {
-    await sleep(POLL_MS);
-    const job = await (await fetch(`/api/aggregate/${jobId}`, { cache: "no-store" })).json();
-    if (!job.ok) throw new Error(`aggregation job ${jobId}: ${job.error}`);
-    onProgress({ jobId, status: job.status, stage: job.stage, elapsedMs: job.elapsedMs });
-    if (job.status === "error") throw new Error(job.error);
-    if (job.status === "done") {
-      out = job.result;
-      break;
-    }
-  }
-
-  const statement: number[] = out.statement;
-  const agg: Agg = {
-    jobId, depth: out.depth, numBallots: phase.numVoters, waitMs: performance.now() - t0, aggregateMs: out.aggregateMs, kib: out.proofBytes / 1024,
-    proofFile: out.proofFile, ballotDir: out.ballotDir, statement, ballotBoxTally: phase.tally, deriveMs: out.deriveMs, verifyMs: out.verifyMs,
-    verify: out.verify, receipts: [],
-  };
-  onUpdate({ ...agg });
-
-  // Voter device: a fresh worker holding only the voter's own data and the public statement.
-  const voterDevice = spawn();
+function readPrefs(): Partial<Prefs> {
   try {
-    await call(voterDevice, { cmd: "ping" });
-    const receiptRoot = statement.slice(RECEIPT_ROOT, RECEIPT_ROOT + 8);
-    for (let voter = 0; voter < phase.numVoters; voter++) {
-      const { nullifier, vote } = phase.ballots[voter];
-      const r = await call(voterDevice, { cmd: "checkReceipt", nullifier, vote, path: out.receipts[voter], receiptRoot });
-      agg.receipts.push({ voter, vote, ms: r.ms, ok: r.ok });
-      onUpdate({ ...agg, receipts: [...agg.receipts] });
-    }
-    const b0 = phase.ballots[0];
-    const forged = await call(voterDevice, {
-      cmd: "checkReceipt", nullifier: b0.nullifier, vote: (b0.vote + 1) % NUM_CANDIDATES, path: out.receipts[0], receiptRoot,
-    });
-    agg.tamper = forged.ok;
-  } finally {
-    voterDevice.terminate();
+    return JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
+  } catch {
+    return {};
   }
-  onUpdate({ ...agg });
-  return agg;
 }
 
-const fmt = (x: number) => x.toFixed(1);
-const secs = (ms: number) => `${(ms / 1000).toFixed(0)} s`;
-const hex = (xs: number[]) => xs.slice(0, 4).map((x) => x.toString(16).padStart(8, "0")).join("") + "…";
-
-function stats(xs: number[]) {
-  if (!xs.length) return "-";
-  const avg = xs.reduce((a, b) => a + b, 0) / xs.length;
-  return `avg ${fmt(avg)} / min ${fmt(Math.min(...xs))} / max ${fmt(Math.max(...xs))} ms`;
-}
-
-function PhaseView({ p }: { p: Phase }) {
-  const rows = [...p.rows].sort((a, b) => a.voter - b.voter);
-  return (
-    <section>
-      <h3>
-        {p.name} — {p.threads} worker{p.threads > 1 ? "s" : ""} · tree depth {p.depth} ({p.numVoters} voters)
-      </h3>
-      <div>setup (ML-DSA keygen + register + sign): {fmt(p.setupMs)} ms</div>
-      <div>prove: {stats(rows.map((r) => r.proveMs))}</div>
-      <div>verify: {stats(rows.map((r) => r.verifyMs))}</div>
-      <div>
-        wall time for {rows.length} ballots: <b>{fmt(p.wallMs)} ms</b> ({fmt((rows.length / p.wallMs) * 1000)} proofs/s)
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>voter</th><th>worker</th><th>vote</th><th>prove ms</th><th>verify ms</th><th>proof KiB</th><th>result</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.voter}>
-              <td>{r.voter}</td><td>{r.worker}</td><td>{r.vote}</td><td>{fmt(r.proveMs)}</td>
-              <td>{fmt(r.verifyMs)}</td><td>{fmt(r.kib)}</td><td>{r.result}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {p.attacks.map(([k, v]) => (
-        <div key={k}>{k}: {v}</div>
-      ))}
-      {p.tally.length > 0 && <div>tally: {p.tally.map((n, c) => `c${c}=${n}`).join("  ")}</div>}
-    </section>
-  );
-}
-
-function JobView({ j }: { j: JobProgress }) {
-  return (
-    <section>
-      <h3>Background aggregation job</h3>
-      <div>job {j.jobId} · {j.status} · {j.stage} · {secs(j.elapsedMs)} elapsed</div>
-      <div>The native aggregator runs on the server; this page polls every {POLL_MS / 1000} s.</div>
-    </section>
-  );
-}
-
-function AggView({ a }: { a: Agg }) {
-  const tally = a.statement.slice(TALLY, TALLY + NUM_CANDIDATES);
-  const counted = tally.reduce((x, y) => x + y, 0);
-  return (
-    <section>
-      <h3>Recursive aggregation — {a.numBallots} ballot proofs → 1 proof (native Rust aggregator, tree depth {a.depth})</h3>
-      <div>
-        native aggregate (verify {a.numBallots} STARKs in-circuit + prove): <b>{fmt(a.aggregateMs)} ms</b>, proof {fmt(a.kib)} KiB → {a.proofFile}
-      </div>
-      <div>individual ballot proofs saved → {a.ballotDir}/</div>
-      <div>eligibility root: {hex(a.statement.slice(0, 8))} · election: {a.statement[8]}</div>
-      <div>receipt root: {hex(a.statement.slice(RECEIPT_ROOT, RECEIPT_ROOT + 8))}</div>
-      <div>
-        tally in proof: {tally.map((n, c) => `c${c}=${n}`).join("  ")} (counts {counted}/{a.numBallots} {counted === a.numBallots ? "✓" : "✗"}) · ballot box:{" "}
-        {a.ballotBoxTally.map((n, c) => `c${c}=${n}`).join("  ")}
-      </div>
-      <div>native auditor: derive verifier key {fmt(a.deriveMs)} ms · verify {fmt(a.verifyMs)} ms → {a.verify}</div>
-      <div>job wall time (upload, queue, aggregate, derive, verify, polling): {fmt(a.waitMs)} ms · job {a.jobId}</div>
-      <table>
-        <thead>
-          <tr><th>voter</th><th>vote</th><th>wasm self-check ms</th><th>receipt in aggregate</th></tr>
-        </thead>
-        <tbody>
-          {a.receipts.map((r) => (
-            <tr key={r.voter}>
-              <td>{r.voter}</td><td>{r.vote}</td><td>{fmt(r.ms)}</td><td>{r.ok ? "✓" : "✗"}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {a.tamper !== undefined && <div>voter 0 claims a different vote with the same path: {a.tamper ? "✓ (BUG)" : "✗ rejected"}</div>}
-    </section>
-  );
+function newId() {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
 export default function Home() {
-  const [depthRange, setDepthRange] = useState({ min: 1, max: 5 });
+  // Settings (persisted per browser).
+  const [range, setRange] = useState({ min: 1, max: 5 });
   const [depth, setDepth] = useState(3);
-  const [threads, setThreads] = useState(4);
-  const [maxThreads, setMaxThreads] = useState(8);
-  const [running, setRunning] = useState(false);
-  const [phases, setPhases] = useState<Phase[]>([]);
-  const [job, setJob] = useState<JobProgress | null>(null);
-  const [agg, setAgg] = useState<Agg | null>(null);
-  const [error, setError] = useState("");
-  const [wasmKiB, setWasmKiB] = useState<number | null>(null);
-  const numVoters = 2 ** depth;
+  const [workers, setWorkers] = useState(4);
+  const [cores, setCores] = useState(8);
+  const [pattern, setPattern] = useState("roundrobin");
+  const [deviceNotes, setDeviceNotes] = useState("");
+  const [includePrivate, setIncludePrivate] = useState(true);
+  const [tab, setTab] = useState<TabId>("setup");
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
+
+  const [server, setServer] = useState<ServerInfo | null>(null);
+  const [serverErr, setServerErr] = useState("");
+
+  // Live session state lives in a ref; `notify` re-renders at most once per animation frame.
+  const [, setTick] = useState(0);
+  const raf = useRef(0);
+  const notify = useCallback(() => {
+    if (raf.current) return;
+    raf.current = requestAnimationFrame(() => {
+      raf.current = 0;
+      setTick((t) => t + 1);
+    });
+  }, []);
+  const sRef = useRef<Session | null>(null);
+  if (!sRef.current) sRef.current = newSession(emptyState(), notify);
+  const S = sRef.current;
+  const st = S.state;
+  const reportId = useRef(newId());
+
+  // History & comparison.
+  const [history, setHistory] = useState<Report[]>([]);
+  const [imported, setImported] = useState<Report[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
 
   useEffect(() => {
+    const p = readPrefs();
     const hc = navigator.hardwareConcurrency || 4;
-    setMaxThreads(hc);
-    setThreads(Math.min(hc, 2 ** 3));
-    fetch("/pkg/voter_stark_wasm_bg.wasm")
-      .then((r) => r.arrayBuffer())
-      .then((b) => setWasmKiB(b.byteLength / 1024))
-      .catch(() => {});
-    // Depth bounds come from Rust, so the GUI cannot drift from what the circuits support.
+    setCores(hc);
+    if (typeof p.depth === "number") setDepth(p.depth);
+    setWorkers(typeof p.workers === "number" ? p.workers : Math.min(hc, 8));
+    if (typeof p.pattern === "string") setPattern(p.pattern);
+    if (typeof p.deviceNotes === "string") setDeviceNotes(p.deviceNotes);
+    if (typeof p.includePrivate === "boolean") setIncludePrivate(p.includePrivate);
+    if (p.tab === "reports") setTab("reports");
+    setHistory(loadHistory());
+    setPrefsLoaded(true);
+
+    fetchJson("/api/info")
+      .then(({ body }) => (body.ok ? setServer(body) : setServerErr(body.error ?? "unknown error")))
+      .catch((e) => setServerErr(errText(e)));
+    // Depth bounds come from Rust (via wasm), so the GUI cannot drift from what the circuits support.
     const w = spawn();
     call(w, { cmd: "ping" })
       .then((r) => {
-        setDepthRange({ min: r.minDepth, max: r.maxDepth });
-        setDepth(r.defaultDepth);
+        setRange({ min: r.minDepth, max: r.maxDepth });
+        if (typeof p.depth !== "number") setDepth(r.defaultDepth);
       })
-      .catch(() => {})
-      .finally(() => w.terminate());
-  }, []);
+      .catch((e) => log(S, "setup", `could not load wasm: ${errText(e)} (run npm run wasm?)`, "error"))
+      .finally(() => terminate(w));
+  }, [S]);
 
-  function changeDepth(d: number) {
-    const clamped = Math.max(depthRange.min, Math.min(depthRange.max, Math.round(d) || depthRange.min));
-    setDepth(clamped);
-    setThreads((t) => Math.min(t, 2 ** clamped));
-  }
-
-  async function run() {
-    setRunning(true);
-    setError("");
-    setPhases([]);
-    setJob(null);
-    setAgg(null);
-    const coord = spawn();
+  useEffect(() => {
+    if (!prefsLoaded) return;
     try {
-      await call(coord, { cmd: "ping" });
-      const show = (i: number) => (p: Phase) =>
-        setPhases((ps) => {
-          const c = [...ps];
-          c[i] = p;
-          return c;
-        });
-      await runPhase("Sequential", 1, depth, coord, show(0));
-      const parallel = await runPhase("Parallel", Math.min(threads, numVoters), depth, coord, show(1));
-      coord.terminate();
-      await runAggregate(parallel, setJob, setAgg);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      coord.terminate();
-      setRunning(false);
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, workers, pattern, deviceNotes, includePrivate, tab } satisfies Prefs));
+    } catch {
+      // Private mode or blocked storage: settings just aren't remembered.
     }
+  }, [prefsLoaded, depth, workers, pattern, deviceNotes, includePrivate, tab]);
+
+  // Warn before leaving while something runs (a server job keeps running and can be loaded by id).
+  useEffect(() => {
+    if (!st.busy) return;
+    const h = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", h);
+    return () => window.removeEventListener("beforeunload", h);
+  }, [st.busy]);
+
+  const e = st.election;
+  const voters = e?.voters ?? 2 ** depth;
+  const maxWorkers = Math.max(1, Math.min(cores, voters));
+  const nWorkers = Math.min(workers, maxWorkers);
+  const accepted = Object.values(st.ballots.rows).filter((r) => r.result === "Ok(())").length;
+  const allAccepted = !!e && accepted === e.voters;
+  const busy = st.busy !== null;
+  const aggOk = st.agg?.result?.verify === "Ok(())";
+  const receiptsOk = st.receipts?.length ? st.receipts.every((r) => r.ok) : null;
+
+  // Built on every render of the Reports tab (cheap; renders are throttled to one per frame).
+  const report = tab === "reports" && (e || st.agg) ? buildReport(st, { id: reportId.current, server, deviceNotes, includePrivate: true }) : null;
+
+  function remember() {
+    const r = buildReport(S.state, { id: reportId.current, server, deviceNotes, includePrivate: true });
+    setHistory((h) => {
+      const next = [r, ...h.filter((x) => x.id !== r.id)].slice(0, HISTORY_MAX);
+      saveHistory(next);
+      return next;
+    });
   }
+
+  const act = (label: string, stage: Stage, fn: () => Promise<unknown>) => action(S, label, stage, fn);
+
+  const doCreate = () =>
+    act("create election", "setup", async () => {
+      reportId.current = newId();
+      await createElection(S, depth);
+    });
+  const doProve = () => act("prove ballots", "ballots", () => proveAll(S, nWorkers, pattern));
+  const doAggregate = (forged: boolean) =>
+    act("aggregation", "aggregation", async () => {
+      await aggregate(S, { aggregateAttacks: forged });
+      remember();
+    });
+
+  const runAll = () =>
+    act("run all", "setup", async () => {
+      reportId.current = newId();
+      setTab("setup");
+      await createElection(S, depth);
+      setTab("ballots");
+      await proveAll(S, nWorkers, pattern);
+      if (!Object.values(S.state.ballots.rows).every((r) => r.result === "Ok(())")) throw new Error("not every ballot was accepted; stopping before aggregation");
+      setTab("aggregation");
+      await aggregate(S, { aggregateAttacks: false });
+      log(S, "setup", "run all complete ✓");
+      remember();
+    });
+
+  const tabs: { id: TabId; label: string; status: string; disabled?: string }[] = [
+    { id: "setup", label: "1 Setup", status: e ? `✓ depth ${e.depth}` : "" },
+    { id: "ballots", label: "2 Ballots", status: e ? `${accepted}/${e.voters}` : "", disabled: e ? undefined : "create an election first" },
+    {
+      id: "aggregation",
+      label: "3 Aggregation",
+      status: st.agg ? (st.agg.result ? (aggOk ? `✓${receiptsOk ? " · receipts ✓" : ""}` : "✗") : st.agg.status === "error" ? "✗" : "…") : "",
+      disabled: e || st.agg ? undefined : "create an election first",
+    },
+    { id: "reports", label: "4 Reports", status: st.attacks.length ? `${st.attacks.filter((a) => a.rejected).length}/${st.attacks.length} attacks rejected` : "" },
+  ];
+
+  const historyCard = (
+    <HistoryCard
+      history={history}
+      imported={imported}
+      selected={selected}
+      setSelected={setSelected}
+      onImport={(r) => setImported((xs) => [r, ...xs.filter((x) => x.id !== r.id)])}
+      onRemove={(id) => {
+        setImported((xs) => xs.filter((x) => x.id !== id));
+        setHistory((h) => {
+          const next = h.filter((x) => x.id !== id);
+          saveHistory(next);
+          return next;
+        });
+        setSelected((s) => s.filter((x) => x !== id));
+      }}
+      onClear={() => {
+        setHistory([]);
+        saveHistory([]);
+      }}
+      onLoadJob={(id) => {
+        setTab("aggregation");
+        act("load job", "aggregation", () => loadJob(S, id));
+      }}
+      busy={busy}
+    />
+  );
+  const compare = selected.map((id) => [...imported, ...history].find((r) => r.id === id)).filter((r): r is Report => !!r);
 
   return (
-    <main>
-      <h2>voter_stark — Plonky3 WASM benchmark (client-side)</h2>
-      <div>
-        Poseidon2/BabyBear STARK, hiding FRI. wasm: {wasmKiB ? `${fmt(wasmKiB)} KiB` : "…"} · cores: {maxThreads}
-      </div>
-      <p>
-        tree depth{" "}
-        <input
-          type="number"
-          min={depthRange.min}
-          max={depthRange.max}
-          value={depth}
-          disabled={running}
-          onChange={(e) => changeDepth(Number(e.target.value))}
-        />{" "}
-        → <b>{numVoters} voters</b>, {numVoters} ballots aggregated into 1 proof (native aggregator needs ~{fmt(numVoters * AGG_GB_PER_BALLOT)} GB RAM)
-      </p>
-      <p>
-        parallel workers{" "}
-        <input
-          type="number"
-          min={1}
-          max={numVoters}
-          value={threads}
-          disabled={running}
-          onChange={(e) => setThreads(Math.max(1, Math.min(numVoters, Number(e.target.value) || 1)))}
-        />{" "}
-        <button onClick={run} disabled={running}>
-          {running ? "running…" : "Run"}
-        </button>
-      </p>
-      {error && <p className="err">{error}</p>}
-      {phases.map((p) => p && <PhaseView key={p.name} p={p} />)}
-      {job && !agg && <JobView j={job} />}
-      {agg && <AggView a={agg} />}
-    </main>
+    <div className="app">
+      <header className="top">
+        <div className="top-row">
+          <h1>voter_stark</h1>
+          <span className="muted">Plonky3 ballots in the browser (wasm) · recursive aggregation on the server</span>
+        </div>
+        <ServerLine info={server} error={serverErr} />
+        <div className="status-line">
+          {e ? (
+            <>
+              election {e.electionId} · depth {e.depth} · {e.voters} voters · root <span className="mono">{shortHex(e.root)}</span> · ballots {accepted}/{e.voters} accepted
+              {st.agg && <> · aggregate {st.agg.result ? (aggOk ? <span className="ok-text">verified ✓</span> : <span className="bad-text">{st.agg.result.verify}</span>) : st.agg.status}</>}
+              {receiptsOk != null && <> · receipts {receiptsOk ? <span className="ok-text">✓</span> : <span className="bad-text">✗</span>}</>}
+            </>
+          ) : (
+            <span className="muted">no election yet</span>
+          )}
+        </div>
+      </header>
+
+      <nav className="tabbar" role="tablist">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            role="tab"
+            aria-selected={tab === t.id}
+            className={`tab ${tab === t.id ? "active" : ""}`}
+            disabled={!!t.disabled}
+            title={t.disabled}
+            onClick={() => setTab(t.id)}
+          >
+            {t.label}
+            {t.status && <span className="tab-status">{t.status}</span>}
+          </button>
+        ))}
+        <span className="spacer" />
+        {busy ? (
+          <span className="busy">
+            <Spinner /> {st.busy}
+            <button className="btn small" onClick={() => cancel(S)}>Cancel</button>
+          </span>
+        ) : (
+          <button className="btn primary" onClick={runAll} title={`Create a depth-${depth} election, prove all ballots on ${nWorkers} workers, aggregate, check receipts`}>
+            Run all (depth {depth})
+          </button>
+        )}
+      </nav>
+
+      <main className="tab-body">
+        <div hidden={tab !== "setup"}>
+          <SetupTab st={st} depth={depth} setDepth={setDepth} range={range} onCreate={doCreate} busy={busy} />
+        </div>
+        <div hidden={tab !== "ballots"}>
+          <BallotsTab
+            st={st}
+            workers={nWorkers}
+            setWorkers={setWorkers}
+            maxWorkers={maxWorkers}
+            pattern={pattern}
+            setPattern={setPattern}
+            onProve={doProve}
+            onBenchmark={() => act("benchmark", "ballots", () => benchmark(S, nWorkers))}
+            onAttack={(kind: BallotAttack, v: number) => act("ballot attack", "attacks", () => ballotAttack(S, kind, v))}
+            busy={busy}
+          />
+        </div>
+        <div hidden={tab !== "aggregation"}>
+          <AggregationTab
+            st={st}
+            allAccepted={allAccepted}
+            onAggregate={doAggregate}
+            onResume={() =>
+              act("resume job", "aggregation", async () => {
+                if (S.state.agg) S.state.agg.retries = 0;
+                await followAggregate(S);
+                remember();
+              })
+            }
+            onBatchAttack={(kind: BatchAttack, k: number, skip: boolean) => act("batch attack", "attacks", () => batchAttack(S, kind, k, skip))}
+            onReceipts={() => act("check receipts", "receipts", () => checkReceipts(S))}
+            onReceiptAttack={(kind: ReceiptAttack, v: number) => act("receipt attack", "attacks", () => receiptAttack(S, kind, v))}
+            busy={busy}
+          />
+        </div>
+        <div hidden={tab !== "reports"}>
+          <ReportsTab
+            st={st}
+            report={report}
+            compare={compare}
+            deviceNotes={deviceNotes}
+            setDeviceNotes={setDeviceNotes}
+            includePrivate={includePrivate}
+            setIncludePrivate={setIncludePrivate}
+            onSave={remember}
+            history={historyCard}
+          />
+        </div>
+      </main>
+
+      <ConsolePanel
+        lines={st.log}
+        onClear={() => {
+          S.state.log = [];
+          notify();
+        }}
+      />
+    </div>
   );
 }

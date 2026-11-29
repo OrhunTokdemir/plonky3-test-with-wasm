@@ -1,0 +1,39 @@
+// Server environment for the UI and test reports: the machine that runs the native aggregator.
+// Read-only, no permissions involved (Node `os`), best effort for the git commit.
+
+import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
+import os from "node:os";
+import { BIN, REPO } from "../aggregate/jobs";
+
+export const runtime = "nodejs";
+
+function gitCommit(): Promise<string | null> {
+  return new Promise((resolve) => {
+    // Same as the aggregator spawn: editor tooling may LD_PRELOAD Node addons that break child processes.
+    const { LD_PRELOAD: _ld, DYLD_INSERT_LIBRARIES: _dyld, ...env } = process.env;
+    execFile("git", ["rev-parse", "--short", "HEAD"], { cwd: REPO, env, timeout: 3000 }, (err, stdout) =>
+      resolve(err ? null : stdout.trim() || null),
+    );
+  });
+}
+
+export async function GET() {
+  const cpus = os.cpus();
+  const [commit, bin] = await Promise.all([gitCommit(), stat(BIN).catch(() => null)]);
+  return Response.json(
+    {
+      ok: true,
+      cpuModel: cpus[0]?.model?.trim() ?? "unknown",
+      logicalCores: cpus.length,
+      totalMemBytes: os.totalmem(),
+      freeMemBytes: os.freemem(),
+      os: `${os.type()} ${os.release()}`,
+      arch: os.arch(),
+      node: process.version,
+      aggregatorBuiltAt: bin ? bin.mtime.toISOString() : null,
+      gitCommit: commit,
+    },
+    { headers: { "cache-control": "no-store" } },
+  );
+}

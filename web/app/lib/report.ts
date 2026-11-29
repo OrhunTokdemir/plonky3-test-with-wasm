@@ -1,0 +1,415 @@
+// Test reports: a typed, self-describing snapshot of one run, exportable as JSON, a
+// self-contained HTML page (printable to PDF) and an Excel workbook (./xlsx.ts). Reports are
+// also kept as run history in localStorage and can be re-imported to compare runs.
+
+import { fmtBytes, fmtMs, hexDigest, stamp, stats, type Stats } from "./format";
+import { AGG_PV, NUM_CANDIDATES, type AppState, type AttackStage, type ServerInfo } from "./types";
+
+export const REPORT_SCHEMA = "voter-stark-report/v1";
+
+export type PhaseReport = {
+  name: string;
+  workers: number;
+  voters: number;
+  setupMs: number;
+  wallMs: number;
+  proofsPerSec: number;
+  prove: Stats | null;
+  verify: Stats | null;
+  avgProofKiB: number | null;
+  ballots: { voter: number; worker: number; vote: number; proveMs: number; verifyMs: number; kib: number; result: string }[];
+  /** Only in reports from the earlier UI. */
+  attacks?: { attack: string; result: string }[];
+  tally: number[];
+};
+
+export type AttackReport = { stage: AttackStage; attack: string; expected: string; rejected: boolean | null; result: string; at: string };
+
+export type Report = {
+  schema: typeof REPORT_SCHEMA;
+  id: string;
+  createdAt: string;
+  source: "local" | "imported";
+  fileName?: string;
+  kind: "run" | "loaded";
+  settings: { depth: number; voters: number; workers: number; baseline?: boolean };
+  deviceNotes?: string;
+  server?: ServerInfo;
+  outcome: "passed" | "failed" | "incomplete";
+  steps: { step: string; status: string; durationMs: number | null; error?: string }[];
+  setup?: { electionId: number; root: string; signatureBytes: number; setupMs: number; leaves: string[] };
+  phases: PhaseReport[];
+  benchmark?: { label: string; workers: number; ballots: number; wallMs: number; proofsPerSec: number; proveAvgMs: number; verifyAvgMs: number }[];
+  attacks?: AttackReport[];
+  aggregation?: {
+    jobId: string;
+    status: string;
+    totalMs: number | null;
+    stages: { stage: string; startS: number; durationS: number | null }[];
+    aggregateMs?: number;
+    deriveMs?: number;
+    verifyMs?: number;
+    proofBytes?: number;
+    peakRssKb?: number;
+    verify?: string;
+    electionId?: number;
+    eligibilityRoot?: string;
+    receiptRoot?: string;
+    tally?: number[];
+    ballotBoxTally: number[];
+    proofFile?: string;
+    ballotDir?: string;
+  };
+  receipts?: { checked: number; passed: number; tamperRejected?: boolean; rows: { voter: number; vote: number; ms: number; ok: boolean | null }[] };
+  errors: string[];
+  log?: string[];
+};
+
+export function buildReport(st: AppState, opts: { id: string; server?: ServerInfo | null; deviceNotes?: string; includePrivate: boolean }): Report {
+  const e = st.election;
+  const b = st.ballots;
+  const rows = Object.values(b.rows).sort((x, y) => x.voter - y.voter);
+  const accepted = rows.filter((r) => r.result === "Ok(())").length;
+  const phases: PhaseReport[] = rows.length
+    ? [{
+        name: "Ballots", workers: b.workers, voters: e?.voters ?? rows.length, setupMs: e?.setupMs ?? 0, wallMs: b.wallMs ?? 0,
+        proofsPerSec: rows.length && b.wallMs ? (rows.length / b.wallMs) * 1000 : 0,
+        prove: stats(rows.map((r) => r.proveMs)), verify: stats(rows.map((r) => r.verifyMs)), avgProofKiB: stats(rows.map((r) => r.kib))?.avg ?? null,
+        ballots: rows, tally: b.tally,
+      }]
+    : [];
+  let aggregation: Report["aggregation"];
+  if (st.agg) {
+    const a = st.agg;
+    const r = a.result;
+    const t0 = a.startedAt ?? a.stages[0]?.at ?? 0;
+    const end = a.finishedAt ?? Date.now();
+    aggregation = {
+      jobId: a.jobId,
+      status: a.status,
+      totalMs: a.startedAt ? end - a.startedAt : null,
+      stages: a.stages.map((s, i) => ({ stage: s.name, startS: (s.at - t0) / 1000, durationS: a.stages[i + 1] ? (a.stages[i + 1].at - s.at) / 1000 : null })),
+      ballotBoxTally: a.ballotBoxTally,
+      ...(r
+        ? {
+            aggregateMs: r.aggregateMs, deriveMs: r.deriveMs, verifyMs: r.verifyMs, proofBytes: r.proofBytes, peakRssKb: r.peakRssKb,
+            verify: r.verify, electionId: r.statement[AGG_PV.ELECTION_ID],
+            eligibilityRoot: hexDigest(r.statement.slice(AGG_PV.ELIGIBILITY_ROOT, AGG_PV.ELIGIBILITY_ROOT + 8)),
+            receiptRoot: hexDigest(r.statement.slice(AGG_PV.RECEIPT_ROOT, AGG_PV.RECEIPT_ROOT + 8)),
+            tally: r.statement.slice(AGG_PV.TALLY, AGG_PV.TALLY + NUM_CANDIDATES), proofFile: r.proofFile, ballotDir: r.ballotDir,
+          }
+        : {}),
+    };
+  }
+  let receipts: Report["receipts"];
+  if (st.receipts) {
+    const rr = st.receipts;
+    receipts = { checked: rr.filter((r) => r.ok !== null).length, passed: rr.filter((r) => r.ok).length, rows: rr.map(({ voter, vote, ms, ok }) => ({ voter, vote, ms, ok })) };
+  }
+  const attacks: AttackReport[] = st.attacks.map((a) => ({ stage: a.stage, attack: a.attack, expected: a.expected, rejected: a.rejected, result: a.result, at: new Date(a.at).toISOString() }));
+  const errors = st.log.filter((l) => l.level === "error" && l.stage !== "attacks").map((l) => `[${l.stage}] ${l.text}`);
+  const breached = attacks.filter((a) => a.rejected === false);
+  errors.push(...breached.map((a) => `attack ACCEPTED (vulnerability): [${a.stage}] ${a.attack}`));
+
+  const status = (done: boolean, started: boolean) => (done ? "done" : started ? "partial" : "not run");
+  const steps: Report["steps"] = [
+    { step: "1 Setup (Merkle tree + signed root)", status: status(!!e, false), durationMs: e?.setupMs ?? null },
+    { step: "2 Ballots (prove + verify)", status: status(!!e && accepted === e.voters, rows.length > 0), durationMs: b.wallMs ?? null },
+    { step: "3 Aggregation (server job)", status: st.agg ? (st.agg.result ? "done" : st.agg.status) : "not run", durationMs: aggregation?.totalMs ?? null, ...(st.agg?.error ? { error: st.agg.error } : {}) },
+    { step: "4 Receipts", status: receipts ? status(receipts.checked === receipts.rows.length, true) : "not run", durationMs: receipts ? receipts.rows.reduce((s, r) => s + r.ms, 0) : null },
+  ];
+  const verified = aggregation?.verify === "Ok(())";
+  const receiptsOk = !!receipts && receipts.passed === receipts.rows.length;
+  const outcome: Report["outcome"] =
+    breached.length || errors.length || (aggregation?.verify && !verified) || (receipts && receipts.checked === receipts.rows.length && !receiptsOk)
+      ? "failed"
+      : verified && receiptsOk
+        ? "passed"
+        : "incomplete";
+  return {
+    schema: REPORT_SCHEMA,
+    id: opts.id,
+    createdAt: new Date(e?.createdAt ?? Date.now()).toISOString(),
+    source: "local",
+    kind: st.agg?.loaded ? "loaded" : "run",
+    settings: { depth: e?.depth ?? st.agg?.result?.depth ?? 0, voters: e?.voters ?? st.agg?.result?.receipts.length ?? 0, workers: b.workers },
+    ...(opts.includePrivate && opts.deviceNotes?.trim() ? { deviceNotes: opts.deviceNotes.trim() } : {}),
+    ...(opts.includePrivate && opts.server ? { server: opts.server } : {}),
+    outcome,
+    steps,
+    ...(e ? { setup: { electionId: e.electionId, root: hexDigest(e.root), signatureBytes: e.rootSignature.length, setupMs: e.setupMs, leaves: Array.from({ length: e.voters }, (_, i) => hexDigest(e.leaves.slice(i * 8, i * 8 + 8))) } } : {}),
+    phases,
+    ...(st.benchmark.length ? { benchmark: st.benchmark } : {}),
+    attacks,
+    aggregation,
+    receipts,
+    errors,
+    log: st.log.map((l) => `${new Date(l.at).toISOString()} [${l.stage}] ${l.level === "info" ? "" : l.level.toUpperCase() + " "}${l.text}`),
+  };
+}
+
+/** Strip private data from a report (device notes, server info) when the toggle is off. */
+export function withoutPrivate(r: Report): Report {
+  const { deviceNotes: _d, server: _s, ...rest } = r;
+  return rest;
+}
+
+// ---------------------------------------------------------------------------------------------
+// History (localStorage, best effort).
+
+const HISTORY_KEY = "voter-stark-history-v1";
+export const HISTORY_MAX = 20;
+
+export function loadHistory(): Report[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    const xs = raw ? JSON.parse(raw) : [];
+    return Array.isArray(xs) ? xs.filter(isReport) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveHistory(reports: Report[]) {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(reports.slice(0, HISTORY_MAX).map(({ log: _l, ...r }) => r)));
+  } catch {
+    // Storage full or blocked: history just isn't persisted.
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Import.
+
+export function isReport(x: any): x is Report {
+  return !!x && x.schema === REPORT_SCHEMA && typeof x.id === "string" && x.settings && typeof x.settings.depth === "number" && Array.isArray(x.phases);
+}
+
+/** Parse a JSON report or an HTML report produced by `reportHtml` (embedded JSON block). */
+export function parseReportFile(text: string, fileName: string): Report {
+  let data: unknown;
+  const trimmed = text.trimStart();
+  if (trimmed.startsWith("{")) {
+    data = JSON.parse(trimmed);
+  } else {
+    const m = /<script type="application\/json" id="voter-stark-report">([\s\S]*?)<\/script>/.exec(text);
+    if (!m) throw new Error("no embedded report found (expected a voter_stark JSON or HTML report)");
+    data = JSON.parse(m[1]);
+  }
+  if (!isReport(data)) throw new Error(`not a ${REPORT_SCHEMA} report`);
+  return { ...data, source: "imported", fileName };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Comparison rows (shared by the History card, the HTML report and the Excel sheet).
+
+export type CompareRow = { metric: string; values: (string | number | null)[] };
+
+export function compareRows(reports: Report[]): CompareRow[] {
+  const par = (r: Report) => r.phases.find((p) => p.name === "Parallel" || p.name === "Ballots") ?? r.phases[r.phases.length - 1];
+  const base = (r: Report) => r.benchmark?.find((b) => b.workers === 1) ?? r.phases.find((p) => p.name === "Baseline");
+  const row = (metric: string, f: (r: Report) => string | number | null | undefined): CompareRow => ({ metric, values: reports.map((r) => f(r) ?? null) });
+  return [
+    row("Date", (r) => r.createdAt.replace("T", " ").slice(0, 19)),
+    row("Source", (r) => (r.source === "imported" ? `imported (${r.fileName ?? "file"})` : "this browser")),
+    row("Outcome", (r) => r.outcome),
+    row("Tree depth", (r) => r.settings.depth),
+    row("Voters", (r) => r.settings.voters),
+    row("Workers", (r) => r.settings.workers),
+    row("1-worker wall (ms)", (r) => round(base(r)?.wallMs)),
+    row("Proving wall (ms)", (r) => round(par(r)?.wallMs)),
+    row("Avg prove (ms)", (r) => round(par(r)?.prove?.avg)),
+    row("Avg verify (ms)", (r) => round(par(r)?.verify?.avg, 1)),
+    row("Proofs / s", (r) => round(par(r)?.proofsPerSec, 2)),
+    row("Ballot proof (KiB)", (r) => round(par(r)?.avgProofKiB, 1)),
+    row("Aggregate (ms)", (r) => round(r.aggregation?.aggregateMs)),
+    row("Derive key (ms)", (r) => round(r.aggregation?.deriveMs)),
+    row("Server job total (ms)", (r) => round(r.aggregation?.totalMs ?? undefined)),
+    row("Aggregate proof (KiB)", (r) => round(r.aggregation?.proofBytes != null ? r.aggregation.proofBytes / 1024 : undefined, 1)),
+    row("Aggregator peak RAM (GiB)", (r) => round(r.aggregation?.peakRssKb != null ? r.aggregation.peakRssKb / 1024 / 1024 : undefined, 2)),
+    row("Aggregate verify", (r) => r.aggregation?.verify),
+    row("Attacks rejected", (r) => (r.attacks?.length ? `${r.attacks.filter((a) => a.rejected).length}/${r.attacks.length}` : null)),
+    row("Receipts ok", (r) => (r.receipts ? `${r.receipts.passed}/${r.receipts.rows.length}` : null)),
+    row("Server CPU", (r) => r.server?.cpuModel),
+    row("Server RAM (GiB)", (r) => round(r.server ? r.server.totalMemBytes / 1024 ** 3 : undefined, 1)),
+    row("Device notes", (r) => r.deviceNotes),
+  ];
+}
+
+function round(x: number | undefined | null, digits = 0): number | null {
+  if (x == null || !Number.isFinite(x)) return null;
+  const f = 10 ** digits;
+  return Math.round(x * f) / f;
+}
+
+export function reportFileName(r: Report, ext: string) {
+  return `voter-stark-report-d${r.settings.depth}-${stamp(Date.parse(r.createdAt))}.${ext}`;
+}
+
+export function reportJson(r: Report): string {
+  return JSON.stringify(r, null, 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTML report: one self-contained file, inline CSS and SVG, no scripts besides the inert JSON.
+
+const esc = (s: unknown) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+function barChart(values: { label: string; value: number }[], unit: string, color: string): string {
+  if (!values.length) return "";
+  const w = 640;
+  const barH = 14;
+  const gap = 4;
+  const left = 70;
+  const max = Math.max(...values.map((v) => v.value), 1);
+  const h = values.length * (barH + gap) + 4;
+  const bars = values
+    .map((v, i) => {
+      const y = i * (barH + gap);
+      const bw = Math.max(1, ((w - left - 80) * v.value) / max);
+      return `<text x="${left - 6}" y="${y + barH - 3}" text-anchor="end">${esc(v.label)}</text><rect x="${left}" y="${y}" width="${bw.toFixed(1)}" height="${barH}" rx="2" fill="${color}"/><text x="${(left + bw + 6).toFixed(1)}" y="${y + barH - 3}">${esc(v.value.toFixed(v.value < 10 ? 1 : 0))} ${esc(unit)}</text>`;
+    })
+    .join("");
+  return `<svg class="chart" viewBox="0 0 ${w} ${h}" width="100%" role="img">${bars}</svg>`;
+}
+
+function kv(rows: [string, unknown][]): string {
+  return `<table class="kv">${rows.filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join("")}</table>`;
+}
+
+function table(head: string[], rows: unknown[][]): string {
+  return `<table><thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+}
+
+export function reportHtml(r: Report, compare: Report[] = []): string {
+  const a = r.aggregation;
+  const statusClass = r.outcome === "passed" ? "ok" : r.outcome === "failed" ? "bad" : "warn";
+  const sections: string[] = [];
+
+  sections.push(`<section><h2>Summary</h2>${kv([
+    ["Outcome", r.outcome],
+    ["Run", `${r.kind === "loaded" ? "loaded server job" : "full run"} · ${r.createdAt}`],
+    ["Tree depth", `${r.settings.depth} (${r.settings.voters} voters)`],
+    ["Browser workers", r.settings.workers],
+    ["Attacks", r.attacks?.length ? `${r.attacks.filter((x) => x.rejected).length}/${r.attacks.length} rejected` : undefined],
+    ["Aggregate verify", a?.verify],
+    ["Receipts", r.receipts ? `${r.receipts.passed}/${r.receipts.rows.length} ok` : undefined],
+  ])}${r.errors.length ? `<div class="errors">${r.errors.map((e) => `<p>${esc(e)}</p>`).join("")}</div>` : ""}</section>`);
+
+  if (r.deviceNotes || r.server) {
+    sections.push(`<section><h2>Environment</h2>${r.deviceNotes ? `<h3>Device notes (user provided)</h3><p class="notes">${esc(r.deviceNotes)}</p>` : ""}${
+      r.server
+        ? `<h3>Aggregation server</h3>${kv([
+            ["CPU", `${r.server.cpuModel} (${r.server.logicalCores} logical cores)`],
+            ["RAM", `${fmtBytes(r.server.totalMemBytes)} total, ${fmtBytes(r.server.freeMemBytes)} free at report time`],
+            ["OS", `${r.server.os} (${r.server.arch})`],
+            ["Node", r.server.node],
+            ["Aggregator built", r.server.aggregatorBuiltAt],
+            ["Git commit", r.server.gitCommit],
+          ])}`
+        : ""
+    }</section>`);
+  }
+
+  if (r.setup) {
+    sections.push(`<section><h2>Setup: Merkle tree and signed root</h2>${kv([
+      ["Election id", r.setup.electionId],
+      ["Tree depth / voters", `${r.settings.depth} / ${r.settings.voters}`],
+      ["Merkle root", r.setup.root],
+      ["ML-DSA-65 signature", `${r.setup.signatureBytes} bytes`],
+      ["Setup time", fmtMs(r.setup.setupMs)],
+    ])}<details><summary>Leaves H(secret)</summary>${table(["Voter", "Leaf"], r.setup.leaves.map((l, i) => [i, l]))}</details></section>`);
+  }
+
+  sections.push(`<section><h2>Pipeline</h2>${table(["Step", "Status", "Duration", "Error"], r.steps.map((s) => [s.step, s.status, fmtMs(s.durationMs), s.error ?? ""]))}</section>`);
+
+  for (const p of r.phases) {
+    sections.push(`<section><h2>${esc(p.name)} proving (browser, wasm)</h2>${kv([
+      ["Workers", p.workers],
+      ["Ballots", p.ballots.length],
+      ["Wall time", `${fmtMs(p.wallMs)} (${p.proofsPerSec.toFixed(2)} proofs/s)`],
+      ["Prove", p.prove ? `avg ${fmtMs(p.prove.avg)} · min ${fmtMs(p.prove.min)} · max ${fmtMs(p.prove.max)}` : undefined],
+      ["Verify", p.verify ? `avg ${fmtMs(p.verify.avg)} · min ${fmtMs(p.verify.min)} · max ${fmtMs(p.verify.max)}` : undefined],
+      ["Ballot proof size", p.avgProofKiB != null ? `${p.avgProofKiB.toFixed(1)} KiB` : undefined],
+      ["Election setup", fmtMs(p.setupMs)],
+      ["Ballot-box tally", p.tally.map((n, c) => `c${c}=${n}`).join("  ")],
+    ])}<h3>Prove time per voter</h3>${barChart(p.ballots.map((b) => ({ label: `voter ${b.voter}`, value: b.proveMs })), "ms", "#3b82f6")}${
+      p.attacks?.length ? `<h3>Attacks</h3>${table(["Attack", "Result"], p.attacks.map((x) => [x.attack, x.result]))}` : ""
+    }<details><summary>All ballots</summary>${table(["Voter", "Worker", "Vote", "Prove ms", "Verify ms", "KiB", "Result"], p.ballots.map((b) => [b.voter, b.worker, b.vote, b.proveMs.toFixed(0), b.verifyMs.toFixed(1), b.kib.toFixed(1), b.result]))}</details></section>`);
+  }
+
+  if (r.benchmark?.length) {
+    sections.push(`<section><h2>Benchmark: 1 vs N workers (throwaway elections)</h2>${table(["Run", "Workers", "Ballots", "Wall", "Proofs/s", "Avg prove", "Avg verify"], r.benchmark.map((b) => [b.label, b.workers, b.ballots, fmtMs(b.wallMs), b.proofsPerSec.toFixed(2), fmtMs(b.proveAvgMs), fmtMs(b.verifyAvgMs)]))}</section>`);
+  }
+
+  if (a) {
+    sections.push(`<section><h2>Recursive aggregation (native, server)</h2>${kv([
+      ["Job", `${a.jobId} (${a.status})`],
+      ["Ballots aggregated", `${r.settings.voters} → 1 proof`],
+      ["Aggregate", a.aggregateMs != null ? fmtMs(a.aggregateMs) : undefined],
+      ["Derive verifier key", a.deriveMs != null ? fmtMs(a.deriveMs) : undefined],
+      ["Verify", a.verifyMs != null ? `${fmtMs(a.verifyMs)} → ${a.verify}` : undefined],
+      ["Server job total", a.totalMs != null ? fmtMs(a.totalMs) : undefined],
+      ["Aggregate proof size", a.proofBytes != null ? fmtBytes(a.proofBytes) : undefined],
+      ["Aggregator peak RAM", a.peakRssKb != null ? fmtBytes(a.peakRssKb * 1024) : undefined],
+      ["Election id", a.electionId],
+      ["Eligibility root", a.eligibilityRoot],
+      ["Receipt root", a.receiptRoot],
+      ["Proof file", a.proofFile],
+      ["Ballot files", a.ballotDir],
+    ])}${a.stages.length ? `<h3>Server stages</h3>${table(["Stage", "Start (s)", "Duration (s)"], a.stages.map((s) => [s.stage, s.startS.toFixed(1), s.durationS != null ? s.durationS.toFixed(1) : "–"]))}` : ""}${
+      a.tally ? `<h3>Tally (in proof vs ballot box)</h3>${table(["Candidate", "Aggregate proof", "Ballot box"], a.tally.map((n, c) => [`c${c}`, n, a.ballotBoxTally[c] ?? "–"]))}${barChart(a.tally.map((n, c) => ({ label: `c${c}`, value: n })), "votes", "#10b981")}` : ""
+    }</section>`);
+  }
+
+  if (r.receipts) {
+    sections.push(`<section><h2>Per-voter receipt checks (browser, wasm)</h2><p>${r.receipts.passed}/${r.receipts.rows.length} voters found their own (nullifier, vote) under the receipt root.${r.receipts.tamperRejected != null ? ` Tampered vote with a valid path: ${r.receipts.tamperRejected ? "rejected ✓" : "NOT rejected ✗"}.` : ""}</p><details><summary>All receipts</summary>${table(["Voter", "Vote", "Check ms", "In aggregate"], r.receipts.rows.map((x) => [x.voter, x.vote, x.ms.toFixed(2), x.ok == null ? "not checked" : x.ok ? "✓" : "✗"]))}</details></section>`);
+  }
+
+  if (r.attacks?.length) {
+    const rej = r.attacks.filter((x) => x.rejected).length;
+    sections.push(`<section><h2>Attacks (opt-in tampering)</h2><p>${rej}/${r.attacks.length} attacks rejected.${rej < r.attacks.length ? ' <b class="badtext">Rows marked ACCEPTED are vulnerabilities.</b>' : ""}</p>${table(["Stage", "Attack", "Expected", "Verdict", "Actual result"], r.attacks.map((x) => [x.stage, x.attack, x.expected, x.rejected == null ? "not finished" : x.rejected ? "rejected ✓" : "ACCEPTED ✗", x.result]))}</section>`);
+  }
+
+  if (compare.length > 1) {
+    const rows = compareRows(compare);
+    sections.push(`<section><h2>Comparison</h2>${table(["Metric", ...compare.map((_, i) => `#${i + 1}`)], rows.map((x) => [x.metric, ...x.values.map((v) => v ?? "–")]))}</section>`);
+  }
+
+  if (r.log?.length) sections.push(`<section><h2>Log</h2><details><summary>${r.log.length} lines</summary><pre>${esc(r.log.join("\n"))}</pre></details></section>`);
+
+  // Embedded data for re-import; "<" is escaped so the JSON cannot close the script element.
+  const data = JSON.stringify(r).replace(/</g, "\\u003c");
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>voter_stark test report · depth ${r.settings.depth} · ${esc(r.createdAt.slice(0, 10))}</title>
+<style>
+body{font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#111827;background:#fff;max-width:960px;margin:0 auto;padding:24px 16px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px;border-bottom:1px solid #e5e7eb;padding-bottom:4px}h3{font-size:14px;margin:16px 0 6px;color:#374151}
+.sub{color:#6b7280}.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:600;font-size:12px;text-transform:uppercase}
+.ok{background:#d1fae5;color:#065f46}.bad{background:#fee2e2;color:#991b1b}.warn{background:#fef3c7;color:#92400e}
+table{border-collapse:collapse;width:100%;margin:6px 0 10px;font-variant-numeric:tabular-nums}th,td{border:1px solid #e5e7eb;padding:4px 8px;text-align:left;vertical-align:top}thead th{background:#f9fafb}
+table.kv th{width:220px;background:#f9fafb;font-weight:500}td{word-break:break-word}
+.chart{font:11px ui-monospace,monospace;fill:#374151;max-width:100%}.notes{white-space:pre-wrap;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;padding:8px}
+.errors p,.badtext{color:#991b1b;margin:4px 0}pre{white-space:pre-wrap;font:12px/1.4 ui-monospace,monospace;background:#0f172a;color:#e2e8f0;padding:12px;border-radius:6px}
+details summary{cursor:pointer;color:#2563eb;margin:6px 0}
+@media print{body{padding:0}details{display:block}details>summary{display:none}details[open] pre,details pre{max-height:none}section{break-inside:avoid-page}pre{background:#fff;color:#111;border:1px solid #ccc}}
+</style></head><body>
+<h1>voter_stark test report <span class="badge ${statusClass}">${esc(r.outcome)}</span></h1>
+<div class="sub">Plonky3 Poseidon2/BabyBear STARK ballots proven in the browser (wasm) · ${r.settings.voters} → 1 recursive aggregation on the server · generated ${esc(new Date().toISOString())}</div>
+${sections.join("\n")}
+<script type="application/json" id="voter-stark-report">${data}</script>
+</body></html>`;
+}
+
+export function download(fileName: string, data: BlobPart, mime: string) {
+  const url = URL.createObjectURL(new Blob([data], { type: mime }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
