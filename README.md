@@ -148,8 +148,9 @@ explained on hover) and an Auto / Light / Dark theme switch.
   size and server memory per depth, with charts).
 - **Reports:** downloads, run history and comparison.
 
-**Stopping server jobs.** While an aggregation runs, a panel under the header shows its process
-id, a **Stop aggregation (kill process)** button, and the exact `kill <pid>` / `kill -9 <pid>` /
+**Stopping server jobs.** While an aggregation runs, one line in the header shows its process id
+and time left, a **■ Stop** button and a folded **Job details** section. The section holds the
+time limit, the "keep running" choice, and the exact `kill <pid>` / `kill -9 <pid>` /
 `pkill -f target/release/aggregator` commands to copy into a terminal. The server also stops a
 job by itself in these cases:
 - when the page is closed (unless "keep running" is ticked);

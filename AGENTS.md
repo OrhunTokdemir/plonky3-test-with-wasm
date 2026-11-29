@@ -161,10 +161,17 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
     - `RunWizard` + `run/*Step.tsx`, `SecurityTests`, `Benchmarks`, `ReportsTab`, `HistoryCard`;
     - `VerdictCard`, `Explainer` (+ `Status`), `Term` + `GlossaryPanel`, `ThemeSwitch`;
     - `ConsolePanel`, `ServerCard`, `ui.tsx`;
-    - `ServerJobPanel`: shown under the header from every section while a server job runs.
-      It has the Stop (kill) button, copyable `kill <pid>` / `kill -9 <pid>` / `pgrep` / `pkill`
-      commands, the time limit with +10 min / No limit, and the "keep running if I close this
-      page" choice.
+    - `ServerJobPanel.tsx` (`ServerJobBar`): while a server job runs, one status line in the
+      header, shown from every section. It has the pid, elapsed and time left, a **■ Stop**
+      (kill) button and a "▸ Job details" toggle. The details are folded by default (the choice
+      is remembered in localStorage) and contain:
+      - the time limit with +10 min / No limit;
+      - "keep running if I close this page";
+      - copyable `kill <pid>` / `kill -9 <pid>` / `ps -p` commands, with `pgrep` / `pkill` folded
+        further.
+
+      It replaces the header's "Running: … [Cancel]" line while the job runs. Keep it compact; it
+      must not push the page content down.
 
     Styling is in `app/globals.css`: high-contrast light and dark tokens (`data-theme` on
     `<html>`, applied before paint by `layout.tsx`). Status is always shown as a word plus an

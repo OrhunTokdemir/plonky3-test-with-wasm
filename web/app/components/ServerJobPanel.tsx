@@ -1,18 +1,22 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { clock, fmtMs } from "../lib/format";
 import type { JobState } from "../lib/types";
 import { CopyButton, Spinner, useTicker } from "./ui";
 
 const BIN_PATTERN = "target/release/aggregator";
+const OPEN_KEY = "voter-stark-jobbar-open";
 
 /**
- * Shown whenever a server aggregation job runs: what it is, a clear Stop (kill) button, the exact
- * Linux commands to kill it by hand (with its process id), its time limit and the keep-alive choice.
+ * One line in the header while a server aggregation job runs: status, a Stop (kill) button and a
+ * "Job details" toggle. The details (time limit, keep running, Linux kill commands with the
+ * process id) fold out below the line; closed by default, the choice is remembered.
  */
-export function ServerJobPanel({ job, keepAlive, onStop, onExtend, onNoLimit, onKeepAlive }: {
+export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimit, onKeepAlive }: {
   job: JobState;
+  /** What the page is doing, e.g. "building the aggregate proof". */
+  label: string | null;
   keepAlive: boolean;
   onStop: () => Promise<string>;
   onExtend: (minutes: number) => void;
@@ -20,11 +24,29 @@ export function ServerJobPanel({ job, keepAlive, onStop, onExtend, onNoLimit, on
   onKeepAlive: (on: boolean) => void;
 }) {
   useTicker(true, 1000);
+  const [open, setOpen] = useState(false);
   const [stopping, setStopping] = useState<string | null>(null);
+  useEffect(() => {
+    try {
+      setOpen(localStorage.getItem(OPEN_KEY) === "1");
+    } catch {
+      // Storage blocked: stays closed.
+    }
+  }, []);
+  const toggle = () =>
+    setOpen((o) => {
+      try {
+        localStorage.setItem(OPEN_KEY, o ? "0" : "1");
+      } catch {
+        // Not remembered.
+      }
+      return !o;
+    });
+
   const now = Date.now();
   const elapsed = job.startedAt ? now - job.startedAt : 0;
-  const left = job.deadlineAt ? job.deadlineAt - now : null;
-  const nearLimit = job.limitMs && left !== null && left < job.limitMs * 0.2;
+  const left = job.deadlineAt ? Math.max(0, job.deadlineAt - now) : null;
+  const nearLimit = !!job.limitMs && left !== null && left < job.limitMs * 0.2;
   const pid = job.pid;
   const commands: [string, string][] = pid
     ? [
@@ -39,67 +61,67 @@ export function ServerJobPanel({ job, keepAlive, onStop, onExtend, onNoLimit, on
   ];
 
   return (
-    <section className="job-panel" aria-label="Server aggregation job" data-job-id={job.jobId} data-pid={pid}>
-      <div className="job-panel-head">
-        <div>
-          <h2>
-            <Spinner /> Server aggregation {job.status === "queued" ? "queued" : "running"}
-          </h2>
-          <p className="small">
-            Job <span className="mono">{job.jobId.slice(0, 8)}</span> <CopyButton text={job.jobId} label="copy id" /> · process id{" "}
-            <b className="mono">{pid ?? "– (not started yet)"}</b> · {job.stage} · running for {fmtMs(elapsed)}
-          </p>
-        </div>
+    <div className="job-bar-wrap" data-job-id={job.jobId} data-pid={pid}>
+      <div className="job-bar busy" role="status">
+        <span className="job-bar-text">
+          <Spinner /> {label ? <span className="job-bar-label">Running: {label} · </span> : null}server job <span className="mono">{job.jobId.slice(0, 8)}</span>
+          {" · "}
+          {job.status === "queued" ? "queued" : <>pid <b className="mono">{pid ?? "–"}</b> · {fmtMs(elapsed)}</>}
+          {left !== null && <span className={nearLimit ? "warn-text" : "muted"}> · {fmtMs(left)} left</span>}
+          {job.limitMs === null && <span className="muted"> · no time limit</span>}
+          {stopping && <span className="warn-text"> · {stopping}</span>}
+        </span>
         <span className="spacer" />
         <button
-          className="btn danger big"
+          className="btn danger small"
           disabled={stopping !== null}
+          title="Kill the aggregator process on the server"
           onClick={() => {
             if (!window.confirm(`Stop the server aggregation${pid ? ` (process ${pid})` : ""}? The work done so far is lost.`)) return;
             setStopping("stopping…");
             onStop().then(setStopping, (e) => setStopping(`could not stop: ${e}`));
           }}
         >
-          ■ Stop aggregation (kill process)
+          ■ Stop
+        </button>
+        <button className="btn small" onClick={toggle} aria-expanded={open}>
+          {open ? "▾" : "▸"} Job details
         </button>
       </div>
-      {stopping && <p className="warn-text small">{stopping}</p>}
 
-      <div className="job-panel-grid">
-        <div>
-          <h4>Time limit</h4>
-          <p className={`small ${nearLimit ? "warn-text" : ""}`}>
-            {job.limitMs === null || job.deadlineAt === null
-              ? "No limit: it runs until it finishes or you stop it."
-              : job.deadlineAt
-                ? <>Stops automatically at {clock(job.deadlineAt).slice(0, 8)} ({fmtMs(Math.max(0, left!))} left of {fmtMs(job.limitMs!)}).{nearLimit && " A slow computer may need more time: extend it."}</>
-                : <>{fmtMs(job.limitMs ?? 0)} once it starts.</>}
-          </p>
-          <div className="actions tight">
+      {open && (
+        <div className="job-details">
+          <div className="job-details-row">
+            <b>Time limit</b>
+            <span className={nearLimit ? "warn-text" : ""}>
+              {job.limitMs === null || job.deadlineAt === null
+                ? "none: it runs until it finishes or you stop it"
+                : job.deadlineAt
+                  ? <>stops at {clock(job.deadlineAt).slice(0, 8)} ({fmtMs(left ?? 0)} left of {fmtMs(job.limitMs!)}){nearLimit && " · a slow computer may need more time"}</>
+                  : <>{fmtMs(job.limitMs ?? 0)} once it starts</>}
+            </span>
             <button className="btn small" onClick={() => onExtend(10)}>+10 min</button>
             <button className="btn small" onClick={onNoLimit} disabled={job.limitMs === null}>No limit</button>
           </div>
+          <div className="job-details-row">
+            <label className="check">
+              <input type="checkbox" checked={keepAlive} onChange={(e) => onKeepAlive(e.target.checked)} /> keep running if I close this page
+            </label>
+            <span className="muted small">
+              {keepAlive ? "Load it later by job id; stop it here or with the commands below." : "Otherwise closing the page stops it (after a browser crash: within 60 s)."}
+            </span>
+          </div>
+          <div>
+            <b>Kill it from a Linux terminal</b> <span className="muted small">(if the Stop button does not work)</span>
+            {pid ? <Commands rows={commands} /> : <p className="muted small">The process id appears once the job leaves the queue.</p>}
+            <details className="small">
+              <summary>Stray aggregator processes (e.g. from an old server)</summary>
+              <Commands rows={stray} />
+            </details>
+          </div>
         </div>
-        <div>
-          <h4>If you close this page</h4>
-          <label className="check small">
-            <input type="checkbox" checked={keepAlive} onChange={(e) => onKeepAlive(e.target.checked)} /> keep it running (load it later by job id)
-          </label>
-          <p className="muted small">
-            {keepAlive
-              ? "It keeps running when this page is closed; stop it here or with the commands below."
-              : "Closing or reloading this page stops it. If the browser crashes, the server stops it after 60 s without a status check."}
-          </p>
-        </div>
-      </div>
-
-      <details className="advanced" open>
-        <summary>If the button does not work: kill it from a Linux terminal</summary>
-        {pid ? <Commands rows={commands} /> : <p className="muted small">The process id appears once the job leaves the queue.</p>}
-        <p className="muted small">Find any stray aggregator processes (e.g. from an old server):</p>
-        <Commands rows={stray} />
-      </details>
-    </section>
+      )}
+    </div>
   );
 }
 

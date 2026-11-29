@@ -8,7 +8,7 @@ import { HistoryCard } from "./components/HistoryCard";
 import { ReportsTab } from "./components/ReportsTab";
 import { RunWizard, type RunStep } from "./components/RunWizard";
 import { SecurityTests } from "./components/SecurityTests";
-import { ServerJobPanel } from "./components/ServerJobPanel";
+import { ServerJobBar } from "./components/ServerJobPanel";
 import { ServerLine } from "./components/ServerCard";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { Spinner } from "./components/ui";
@@ -260,34 +260,35 @@ export default function Home() {
             </button>
           ))}
           <span className="spacer" />
-          {busy && (
+          {busy && jobs.length === 0 && (
             <span className="busy" role="status">
               <Spinner /> Running: {busyLabel}
               <button className="btn small" onClick={() => [R, T, B].forEach((S) => S.state.busy && cancel(S))}>Cancel</button>
             </span>
           )}
         </nav>
+        {jobs.map((j) => (
+          <ServerJobBar
+            key={j.jobId}
+            job={j}
+            label={busyLabel}
+            keepAlive={j.keepAlive ?? keepAlive}
+            onStop={async () => {
+              // The waiting page action ends by itself once its poll sees the job cancelled.
+              const m = await stopJob(j.jobId);
+              log(R, "server", `job ${j.jobId.slice(0, 8)} (pid ${j.pid ?? "–"}): ${m}`, "warn");
+              return m;
+            }}
+            onExtend={(min) => updateServerJob(j.jobId, { extendMinutes: min }).then(() => log(R, "server", `job ${j.jobId.slice(0, 8)}: time limit extended by ${min} min`)).catch((x) => log(R, "server", errText(x), "error"))}
+            onNoLimit={() => updateServerJob(j.jobId, { noLimit: true }).then(() => log(R, "server", `job ${j.jobId.slice(0, 8)}: time limit removed`, "warn")).catch((x) => log(R, "server", errText(x), "error"))}
+            onKeepAlive={(on) => {
+              setKeepAlive(on);
+              updateServerJob(j.jobId, { keepAlive: on }).catch((x) => log(R, "server", errText(x), "error"));
+            }}
+          />
+        ))}
         <ServerLine info={server} error={serverErr} />
       </header>
-
-      {jobs.map((j) => (
-        <ServerJobPanel
-          key={j.jobId}
-          job={j}
-          keepAlive={j.keepAlive ?? keepAlive}
-          onStop={async () => {
-            const m = await stopJob(j.jobId);
-            log(R, "server", `job ${j.jobId.slice(0, 8)} (pid ${j.pid ?? "–"}): ${m}`, "warn");
-            return m;
-          }}
-          onExtend={(min) => updateServerJob(j.jobId, { extendMinutes: min }).then(() => log(R, "server", `job ${j.jobId.slice(0, 8)}: time limit extended by ${min} min`)).catch((x) => log(R, "server", errText(x), "error"))}
-          onNoLimit={() => updateServerJob(j.jobId, { noLimit: true }).then(() => log(R, "server", `job ${j.jobId.slice(0, 8)}: time limit removed`, "warn")).catch((x) => log(R, "server", errText(x), "error"))}
-          onKeepAlive={(on) => {
-            setKeepAlive(on);
-            updateServerJob(j.jobId, { keepAlive: on }).catch((x) => log(R, "server", errText(x), "error"));
-          }}
-        />
-      ))}
 
       <main className="content">
         {mode === "run" && (

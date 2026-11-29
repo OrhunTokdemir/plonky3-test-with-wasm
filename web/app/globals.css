@@ -870,47 +870,40 @@ details.details[open] > div {
   }
 }
 
-/* Server job panel: always visible while an aggregation runs on the server. */
-.job-panel {
-  border: 2px solid var(--fail);
-  border-radius: 8px;
-  padding: 12px 16px;
-  margin: 12px 0;
-  background: var(--bg);
-}
-.job-panel h2 {
-  font-size: 1.05rem;
-  margin: 0 0 4px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.job-panel h4 {
-  margin: 8px 0 4px;
-  font-size: 0.9rem;
-}
-.job-panel p {
-  margin: 2px 0;
-}
-.job-panel-head {
+/* Server job: one status line in the header, details fold out below it. */
+.job-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 6px 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
 }
-.job-panel-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px 24px;
+.job-bar-text {
+  min-width: 0;
 }
-@media (max-width: 700px) {
-  .job-panel-grid {
-    grid-template-columns: 1fr;
+@media (max-width: 600px) {
+  .job-bar-label {
+    display: none;
   }
 }
-.actions.tight {
-  margin: 4px 0;
-  gap: 6px;
+.job-details {
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin: 6px 0 8px;
+  display: grid;
+  gap: 8px;
+}
+.job-details-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.job-details details summary {
+  cursor: pointer;
+  color: var(--accent);
 }
 .btn.danger {
   color: var(--fail);
