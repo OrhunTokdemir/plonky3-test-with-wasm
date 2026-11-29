@@ -11,12 +11,19 @@ const FILTERS: { id: "all" | Stage; label: string }[] = [
   { id: "aggregation", label: "Aggregation" },
   { id: "server", label: "Server" },
   { id: "receipts", label: "Receipts" },
-  { id: "attacks", label: "Attacks" },
+  { id: "attacks", label: "Security tests" },
 ];
 
 /** The one console of the page: every stage logs here. Docked at the bottom of every tab. */
 export function ConsolePanel({ lines, onClear }: { lines: LogLine[]; onClear: () => void }) {
-  const [open, setOpen] = useState(true);
+  // Collapsed by default; opens by itself when a new error is logged.
+  const [open, setOpen] = useState(false);
+  const errors = lines.filter((l) => l.level === "error").length;
+  const seenErrors = useRef(0);
+  useEffect(() => {
+    if (errors > seenErrors.current) setOpen(true);
+    seenErrors.current = errors;
+  }, [errors]);
   const [stage, setStage] = useState<"all" | Stage>("all");
   const [problemsOnly, setProblemsOnly] = useState(false);
   const [tall, setTall] = useState(false);
@@ -37,11 +44,11 @@ export function ConsolePanel({ lines, onClear }: { lines: LogLine[]; onClear: ()
     <div className={`console ${open ? "" : "closed"} ${tall ? "tall" : ""}`}>
       <div className="console-bar">
         <button className="btn-link strong" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
-          {open ? "▾" : "▸"} Console
+          {open ? "▾" : "▸"} Console (technical log)
         </button>
-        <span className="muted">
-          {lines.length} lines{problems ? <> · <span className="bad-text">{problems} warnings/errors</span></> : null}
-        </span>
+        <span className="muted small">{lines.length} lines</span>
+        {errors > 0 && <span className="badge-error">{errors} error{errors === 1 ? "" : "s"}</span>}
+        {problems - errors > 0 && <span className="muted small">{problems - errors} warning{problems - errors === 1 ? "" : "s"}</span>}
         {open && (
           <>
             <span className="spacer" />
@@ -71,7 +78,7 @@ export function ConsolePanel({ lines, onClear }: { lines: LogLine[]; onClear: ()
             stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
           }}
         >
-          {shown.length === 0 && <div className="muted">No output yet. Start with tab 1 (Setup) or “Run all”.</div>}
+          {shown.length === 0 && <div className="muted">No output yet.</div>}
           {shown.map((l, i) => (
             <div key={i} className={`line l-${l.level}`}>
               <span className="ts">{clock(l.at)}</span>

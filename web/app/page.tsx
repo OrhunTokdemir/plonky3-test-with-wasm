@@ -1,30 +1,41 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { AggregationTab } from "./components/AggregationTab";
-import { BallotsTab } from "./components/BallotsTab";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Benchmarks } from "./components/Benchmarks";
 import { ConsolePanel } from "./components/ConsolePanel";
+import { GlossaryPanel } from "./components/GlossaryPanel";
 import { HistoryCard } from "./components/HistoryCard";
 import { ReportsTab } from "./components/ReportsTab";
+import { RunWizard, type RunStep } from "./components/RunWizard";
+import { SecurityTests } from "./components/SecurityTests";
 import { ServerLine } from "./components/ServerCard";
-import { SetupTab } from "./components/SetupTab";
+import { ThemeSwitch } from "./components/ThemeSwitch";
 import { Spinner } from "./components/ui";
-import type { BallotAttack, BatchAttack, ReceiptAttack } from "./lib/attacks";
-import { shortHex } from "./lib/format";
 import { buildReport, HISTORY_MAX, loadHistory, saveHistory, type Report } from "./lib/report";
 import {
-  action, aggregate, ballotAttack, batchAttack, benchmark, cancel, checkReceipts, createElection, followAggregate, loadJob, log, newSession,
-  proveAll, receiptAttack, type Session,
+  action, aggregate, benchmark, cancel, checkReceipts, createElection, depthSweep, followAggregate, loadJob, log, newSession, proveAll,
+  type Session,
 } from "./lib/stages";
+import { emptySuite, runSuite, type SuiteState } from "./lib/suite";
 import { emptyState, type ServerInfo, type Stage } from "./lib/types";
+import { verdict } from "./lib/verdict";
 import { call, errText, fetchJson, spawn, terminate } from "./lib/workers";
 
 // Ballots are proven and verified in browser Web Workers (public/worker.js, wasm). Recursive
 // aggregation runs natively on the server as a background job; this page only queues and polls it.
+//
+// Three independent sessions: the guided run, the security test suite (its own small election by
+// default) and the benchmarks (throwaway elections). Only one action runs at a time across all.
 
-const PREFS_KEY = "voter-stark-prefs-v2";
-type TabId = "setup" | "ballots" | "aggregation" | "reports";
-type Prefs = { depth: number; workers: number; pattern: string; deviceNotes: string; includePrivate: boolean; tab: TabId };
+const PREFS_KEY = "voter-stark-prefs-v3";
+type Mode = "run" | "security" | "bench" | "reports";
+const MODES: { id: Mode; label: string; hint: string }[] = [
+  { id: "run", label: "Run test", hint: "Walk through one election step by step" },
+  { id: "security", label: "Security tests", hint: "Try to cheat the system and check that every attempt is refused" },
+  { id: "bench", label: "Benchmarks", hint: "Measure browser proving and server aggregation" },
+  { id: "reports", label: "Reports", hint: "Download results, compare runs" },
+];
+type Prefs = { depth: number; workers: number; pattern: string; deviceNotes: string; includePrivate: boolean; mode: Mode };
 
 function readPrefs(): Partial<Prefs> {
   try {
@@ -39,21 +50,21 @@ function newId() {
 }
 
 export default function Home() {
-  // Settings (persisted per browser).
   const [range, setRange] = useState({ min: 1, max: 5 });
-  const [depth, setDepth] = useState(3);
+  const [depth, setDepth] = useState(1);
   const [workers, setWorkers] = useState(4);
   const [cores, setCores] = useState(8);
   const [pattern, setPattern] = useState("roundrobin");
   const [deviceNotes, setDeviceNotes] = useState("");
   const [includePrivate, setIncludePrivate] = useState(true);
-  const [tab, setTab] = useState<TabId>("setup");
+  const [mode, setMode] = useState<Mode>("run");
+  const [step, setStep] = useState<RunStep>(0);
+  const [glossary, setGlossary] = useState(false);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
-
   const [server, setServer] = useState<ServerInfo | null>(null);
   const [serverErr, setServerErr] = useState("");
 
-  // Live session state lives in a ref; `notify` re-renders at most once per animation frame.
+  // Live state lives in refs; `notify` re-renders at most once per animation frame.
   const [, setTick] = useState(0);
   const raf = useRef(0);
   const notify = useCallback(() => {
@@ -63,13 +74,14 @@ export default function Home() {
       setTick((t) => t + 1);
     });
   }, []);
-  const sRef = useRef<Session | null>(null);
-  if (!sRef.current) sRef.current = newSession(emptyState(), notify);
-  const S = sRef.current;
-  const st = S.state;
+  const sessions = useRef<{ run: Session; suite: Session; bench: Session; suiteOut: SuiteState } | null>(null);
+  if (!sessions.current) {
+    sessions.current = { run: newSession(emptyState(), notify), suite: newSession(emptyState(), notify), bench: newSession(emptyState(), notify), suiteOut: emptySuite() };
+  }
+  const { run: R, suite: T, bench: B, suiteOut } = sessions.current;
+  const st = R.state;
   const reportId = useRef(newId());
 
-  // History & comparison.
   const [history, setHistory] = useState<Report[]>([]);
   const [imported, setImported] = useState<Report[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
@@ -83,56 +95,61 @@ export default function Home() {
     if (typeof p.pattern === "string") setPattern(p.pattern);
     if (typeof p.deviceNotes === "string") setDeviceNotes(p.deviceNotes);
     if (typeof p.includePrivate === "boolean") setIncludePrivate(p.includePrivate);
-    if (p.tab === "reports") setTab("reports");
+    if (p.mode && MODES.some((m) => m.id === p.mode)) setMode(p.mode);
     setHistory(loadHistory());
     setPrefsLoaded(true);
-
     fetchJson("/api/info")
       .then(({ body }) => (body.ok ? setServer(body) : setServerErr(body.error ?? "unknown error")))
       .catch((e) => setServerErr(errText(e)));
     // Depth bounds come from Rust (via wasm), so the GUI cannot drift from what the circuits support.
     const w = spawn();
     call(w, { cmd: "ping" })
-      .then((r) => {
-        setRange({ min: r.minDepth, max: r.maxDepth });
-        if (typeof p.depth !== "number") setDepth(r.defaultDepth);
-      })
-      .catch((e) => log(S, "setup", `could not load wasm: ${errText(e)} (run npm run wasm?)`, "error"))
+      .then((r) => setRange({ min: r.minDepth, max: r.maxDepth }))
+      .catch((e) => log(R, "setup", `could not load wasm: ${errText(e)} (run npm run wasm?)`, "error"))
       .finally(() => terminate(w));
-  }, [S]);
+  }, [R]);
 
   useEffect(() => {
     if (!prefsLoaded) return;
     try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, workers, pattern, deviceNotes, includePrivate, tab } satisfies Prefs));
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, workers, pattern, deviceNotes, includePrivate, mode } satisfies Prefs));
     } catch {
       // Private mode or blocked storage: settings just aren't remembered.
     }
-  }, [prefsLoaded, depth, workers, pattern, deviceNotes, includePrivate, tab]);
+  }, [prefsLoaded, depth, workers, pattern, deviceNotes, includePrivate, mode]);
 
-  // Warn before leaving while something runs (a server job keeps running and can be loaded by id).
+  const busyLabel = R.state.busy ?? T.state.busy ?? B.state.busy;
+  const busy = busyLabel !== null;
   useEffect(() => {
-    if (!st.busy) return;
+    if (!busy) return;
     const h = (e: BeforeUnloadEvent) => e.preventDefault();
     window.addEventListener("beforeunload", h);
     return () => window.removeEventListener("beforeunload", h);
-  }, [st.busy]);
+  }, [busy]);
 
   const e = st.election;
-  const voters = e?.voters ?? 2 ** depth;
-  const maxWorkers = Math.max(1, Math.min(cores, voters));
+  const maxWorkers = Math.max(1, Math.min(cores, e?.voters ?? 2 ** depth));
   const nWorkers = Math.min(workers, maxWorkers);
-  const accepted = Object.values(st.ballots.rows).filter((r) => r.result === "Ok(())").length;
-  const allAccepted = !!e && accepted === e.voters;
-  const busy = st.busy !== null;
-  const aggOk = st.agg?.result?.verify === "Ok(())";
-  const receiptsOk = st.receipts?.length ? st.receipts.every((r) => r.ok) : null;
+  const lines = useMemo(
+    () => [...R.state.log, ...T.state.log, ...B.state.log].sort((a, b) => a.at - b.at),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [R.state.log.length, T.state.log.length, B.state.log.length, R.state.log, T.state.log, B.state.log],
+  );
+  const verdictLines = verdict(st, suiteOut);
 
-  // Built on every render of the Reports tab (cheap; renders are throttled to one per frame).
-  const report = tab === "reports" && (e || st.agg) ? buildReport(st, { id: reportId.current, server, deviceNotes, includePrivate: true }) : null;
+  function reportNow(): Report | null {
+    const any = e || st.agg || Object.keys(suiteOut.results).length || B.state.benchmark.length || B.state.sweep.length;
+    if (!any) return null;
+    const r = buildReport(st, { id: reportId.current, server, deviceNotes, includePrivate: true, suite: suiteOut, benchmark: B.state.benchmark, sweep: B.state.sweep });
+    // Logs of all three sessions, in time order.
+    r.log = lines.map((l) => `${new Date(l.at).toISOString()} [${l.stage}] ${l.level === "info" ? "" : l.level.toUpperCase() + " "}${l.text}`);
+    return r;
+  }
+  const report = mode === "reports" ? reportNow() : null;
 
   function remember() {
-    const r = buildReport(S.state, { id: reportId.current, server, deviceNotes, includePrivate: true });
+    const r = reportNow();
+    if (!r) return;
     setHistory((h) => {
       const next = [r, ...h.filter((x) => x.id !== r.id)].slice(0, HISTORY_MAX);
       saveHistory(next);
@@ -140,45 +157,45 @@ export default function Home() {
     });
   }
 
-  const act = (label: string, stage: Stage, fn: () => Promise<unknown>) => action(S, label, stage, fn);
+  /** Start an action on a session unless anything is running already. */
+  const act = (S: Session, label: string, stage: Stage, fn: () => Promise<unknown>) => (busy ? undefined : action(S, label, stage, fn));
 
-  const doCreate = () =>
-    act("create election", "setup", async () => {
-      reportId.current = newId();
-      await createElection(S, depth);
-    });
-  const doProve = () => act("prove ballots", "ballots", () => proveAll(S, nWorkers, pattern));
-  const doAggregate = (forged: boolean) =>
-    act("aggregation", "aggregation", async () => {
-      await aggregate(S, { aggregateAttacks: forged });
-      remember();
-    });
-
-  const runAll = () =>
-    act("run all", "setup", async () => {
-      reportId.current = newId();
-      setTab("setup");
-      await createElection(S, depth);
-      setTab("ballots");
-      await proveAll(S, nWorkers, pattern);
-      if (!Object.values(S.state.ballots.rows).every((r) => r.result === "Ok(())")) throw new Error("not every ballot was accepted; stopping before aggregation");
-      setTab("aggregation");
-      await aggregate(S, { aggregateAttacks: false });
-      log(S, "setup", "run all complete ✓");
-      remember();
-    });
-
-  const tabs: { id: TabId; label: string; status: string; disabled?: string }[] = [
-    { id: "setup", label: "1 Setup", status: e ? `✓ depth ${e.depth}` : "" },
-    { id: "ballots", label: "2 Ballots", status: e ? `${accepted}/${e.voters}` : "", disabled: e ? undefined : "create an election first" },
-    {
-      id: "aggregation",
-      label: "3 Aggregation",
-      status: st.agg ? (st.agg.result ? (aggOk ? `✓${receiptsOk ? " · receipts ✓" : ""}` : "✗") : st.agg.status === "error" ? "✗" : "…") : "",
-      disabled: e || st.agg ? undefined : "create an election first",
-    },
-    { id: "reports", label: "4 Reports", status: st.attacks.length ? `${st.attacks.filter((a) => a.rejected).length}/${st.attacks.length} attacks rejected` : "" },
-  ];
+  const run = {
+    create: () =>
+      act(R, "creating the election", "setup", async () => {
+        reportId.current = newId();
+        await createElection(R, depth);
+      }),
+    prove: () => act(R, "proving ballots", "ballots", () => proveAll(R, nWorkers, pattern)),
+    aggregate: () =>
+      act(R, "building the aggregate proof", "aggregation", async () => {
+        await aggregate(R, { aggregateAttacks: false });
+        setStep(3);
+        remember();
+      }),
+    resume: () =>
+      act(R, "watching the aggregation job", "aggregation", async () => {
+        if (R.state.agg) R.state.agg.retries = 0;
+        await followAggregate(R);
+        setStep(3);
+        remember();
+      }),
+    receipts: () => act(R, "checking receipts", "receipts", () => checkReceipts(R)),
+    all: () =>
+      act(R, "running all steps", "setup", async () => {
+        reportId.current = newId();
+        setStep(0);
+        await createElection(R, depth);
+        setStep(1);
+        await proveAll(R, Math.min(workers, cores, 2 ** depth), pattern);
+        if (!Object.values(R.state.ballots.rows).every((r) => r.result === "Ok(())")) throw new Error("not every ballot was accepted; stopping before aggregation");
+        setStep(2);
+        await aggregate(R, { aggregateAttacks: false });
+        setStep(3);
+        log(R, "setup", "all steps complete ✓");
+        remember();
+      }),
+  };
 
   const historyCard = (
     <HistoryCard
@@ -201,8 +218,9 @@ export default function Home() {
         saveHistory([]);
       }}
       onLoadJob={(id) => {
-        setTab("aggregation");
-        act("load job", "aggregation", () => loadJob(S, id));
+        setMode("run");
+        setStep(2);
+        act(R, "loading a server job", "aggregation", () => loadJob(R, id));
       }}
       busy={busy}
     />
@@ -213,90 +231,94 @@ export default function Home() {
     <div className="app">
       <header className="top">
         <div className="top-row">
-          <h1>voter_stark</h1>
-          <span className="muted">Plonky3 ballots in the browser (wasm) · recursive aggregation on the server</span>
+          <div>
+            <h1>voter_stark test bench</h1>
+            <div className="muted small">Private, post-quantum voter-eligibility proofs: ballots proven in your browser, combined into one proof on the server.</div>
+          </div>
+          <span className="spacer" />
+          <button className="btn" onClick={() => setGlossary(true)}>Glossary</button>
+          <ThemeSwitch />
         </div>
-        <ServerLine info={server} error={serverErr} />
-        <div className="status-line">
-          {e ? (
-            <>
-              election {e.electionId} · depth {e.depth} · {e.voters} voters · root <span className="mono">{shortHex(e.root)}</span> · ballots {accepted}/{e.voters} accepted
-              {st.agg && <> · aggregate {st.agg.result ? (aggOk ? <span className="ok-text">verified ✓</span> : <span className="bad-text">{st.agg.result.verify}</span>) : st.agg.status}</>}
-              {receiptsOk != null && <> · receipts {receiptsOk ? <span className="ok-text">✓</span> : <span className="bad-text">✗</span>}</>}
-            </>
-          ) : (
-            <span className="muted">no election yet</span>
+        <nav className="modes" aria-label="Sections">
+          {MODES.map((m) => (
+            <button key={m.id} className={`mode ${mode === m.id ? "active" : ""}`} aria-current={mode === m.id ? "page" : undefined} title={m.hint} onClick={() => setMode(m.id)}>
+              {m.label}
+            </button>
+          ))}
+          <span className="spacer" />
+          {busy && (
+            <span className="busy" role="status">
+              <Spinner /> Running: {busyLabel}
+              <button className="btn small" onClick={() => [R, T, B].forEach((S) => S.state.busy && cancel(S))}>Cancel</button>
+            </span>
           )}
-        </div>
+        </nav>
+        <ServerLine info={server} error={serverErr} />
       </header>
 
-      <nav className="tabbar" role="tablist">
-        {tabs.map((t) => (
-          <button
-            key={t.id}
-            role="tab"
-            aria-selected={tab === t.id}
-            className={`tab ${tab === t.id ? "active" : ""}`}
-            disabled={!!t.disabled}
-            title={t.disabled}
-            onClick={() => setTab(t.id)}
-          >
-            {t.label}
-            {t.status && <span className="tab-status">{t.status}</span>}
-          </button>
-        ))}
-        <span className="spacer" />
-        {busy ? (
-          <span className="busy">
-            <Spinner /> {st.busy}
-            <button className="btn small" onClick={() => cancel(S)}>Cancel</button>
-          </span>
-        ) : (
-          <button className="btn primary" onClick={runAll} title={`Create a depth-${depth} election, prove all ballots on ${nWorkers} workers, aggregate, check receipts`}>
-            Run all (depth {depth})
-          </button>
-        )}
-      </nav>
-
-      <main className="tab-body">
-        <div hidden={tab !== "setup"}>
-          <SetupTab st={st} depth={depth} setDepth={setDepth} range={range} onCreate={doCreate} busy={busy} />
-        </div>
-        <div hidden={tab !== "ballots"}>
-          <BallotsTab
+      <main className="content">
+        {mode === "run" && (
+          <RunWizard
             st={st}
+            step={step}
+            setStep={setStep}
+            busy={busy}
+            depth={depth}
+            setDepth={setDepth}
+            range={range}
             workers={nWorkers}
             setWorkers={setWorkers}
             maxWorkers={maxWorkers}
             pattern={pattern}
             setPattern={setPattern}
-            onProve={doProve}
-            onBenchmark={() => act("benchmark", "ballots", () => benchmark(S, nWorkers))}
-            onAttack={(kind: BallotAttack, v: number) => act("ballot attack", "attacks", () => ballotAttack(S, kind, v))}
-            busy={busy}
+            verdict={verdictLines}
+            onCreate={run.create}
+            onRunAll={run.all}
+            onProve={run.prove}
+            onAggregate={run.aggregate}
+            onResume={run.resume}
+            onReceipts={run.receipts}
+            onReports={() => setMode("reports")}
           />
-        </div>
-        <div hidden={tab !== "aggregation"}>
-          <AggregationTab
-            st={st}
-            allAccepted={allAccepted}
-            onAggregate={doAggregate}
-            onResume={() =>
-              act("resume job", "aggregation", async () => {
-                if (S.state.agg) S.state.agg.retries = 0;
-                await followAggregate(S);
+        )}
+        {mode === "security" && (
+          <SecurityTests
+            suite={suiteOut}
+            busy={busy}
+            runElection={e ? { depth: e.depth, voters: e.voters } : undefined}
+            workers={Math.min(cores, 8)}
+            onRun={(o) => {
+              const S = o.fresh ? T : R;
+              act(S, "security tests", "attacks", async () => {
+                await runSuite(S, suiteOut, notify, { ...o, workers: Math.min(cores, 8) });
+                remember();
+              });
+            }}
+          />
+        )}
+        {mode === "bench" && (
+          <Benchmarks
+            bench={B.state.benchmark}
+            sweep={B.state.sweep}
+            busy={busy}
+            cores={cores}
+            range={range}
+            onWorkers={(w, d) => act(B, "worker benchmark", "ballots", () => benchmark(B, w, d))}
+            onSweep={(depths, w) =>
+              act(B, "depth sweep", "aggregation", async () => {
+                B.state.sweep = [];
+                await depthSweep(B, depths, w, (row) => {
+                  B.state.sweep.push(row);
+                  notify();
+                });
                 remember();
               })
             }
-            onBatchAttack={(kind: BatchAttack, k: number, skip: boolean) => act("batch attack", "attacks", () => batchAttack(S, kind, k, skip))}
-            onReceipts={() => act("check receipts", "receipts", () => checkReceipts(S))}
-            onReceiptAttack={(kind: ReceiptAttack, v: number) => act("receipt attack", "attacks", () => receiptAttack(S, kind, v))}
-            busy={busy}
           />
-        </div>
-        <div hidden={tab !== "reports"}>
+        )}
+        {mode === "reports" && (
           <ReportsTab
-            st={st}
+            verdict={verdictLines}
             report={report}
             compare={compare}
             deviceNotes={deviceNotes}
@@ -306,16 +328,17 @@ export default function Home() {
             onSave={remember}
             history={historyCard}
           />
-        </div>
+        )}
       </main>
 
       <ConsolePanel
-        lines={st.log}
+        lines={lines}
         onClear={() => {
-          S.state.log = [];
+          for (const S of [R, T, B]) S.state.log = [];
           notify();
         }}
       />
+      {glossary && <GlossaryPanel onClose={() => setGlossary(false)} />}
     </div>
   );
 }

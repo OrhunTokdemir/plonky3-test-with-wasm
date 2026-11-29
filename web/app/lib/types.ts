@@ -30,6 +30,14 @@ export type BallotsState = {
   tally: number[];
 };
 
+export type SweepRow = {
+  depth: number; voters: number; proveWallMs: number; aggregateMs: number; deriveMs: number; verifyMs: number; jobMs: number;
+  proofBytes: number; peakRssKb?: number; verify: string;
+};
+
+export type TestStatus = "pass" | "fail" | "error" | "running" | "skipped";
+export type TestResult = { status: TestStatus; detail: string; ms: number; at: number };
+
 export type BenchRow = { label: string; workers: number; ballots: number; wallMs: number; proofsPerSec: number; proveAvgMs: number; verifyAvgMs: number };
 
 /** Native aggregator output (src/bin/aggregator.rs). */
@@ -84,6 +92,8 @@ export type AppState = {
   election?: ElectionState;
   ballots: BallotsState;
   benchmark: BenchRow[];
+  /** Depth sweep rows (benchmark session only). */
+  sweep: SweepRow[];
   agg?: AggState;
   /** Status of the batch-attack server job currently running, if any. */
   attackJob?: JobState;
@@ -117,5 +127,5 @@ export function emptyBallots(): BallotsState {
 }
 
 export function emptyState(): AppState {
-  return { ballots: emptyBallots(), benchmark: [], attacks: [], log: [], busy: null };
+  return { ballots: emptyBallots(), benchmark: [], sweep: [], attacks: [], log: [], busy: null };
 }

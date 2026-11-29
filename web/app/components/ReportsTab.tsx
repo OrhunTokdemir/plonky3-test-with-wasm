@@ -2,13 +2,13 @@
 
 import { useState, type ReactNode } from "react";
 import { download, reportFileName, reportHtml, reportJson, withoutPrivate, type Report } from "../lib/report";
-import type { AppState } from "../lib/types";
+import type { VerdictLine } from "../lib/verdict";
 import { reportXlsx } from "../lib/xlsx";
-import { AttacksTable } from "./AttacksTable";
 import { Section } from "./ui";
+import { VerdictCard } from "./VerdictCard";
 
-export function ReportsTab({ st, report, compare, deviceNotes, setDeviceNotes, includePrivate, setIncludePrivate, onSave, history }: {
-  st: AppState;
+export function ReportsTab({ verdict, report, compare, deviceNotes, setDeviceNotes, includePrivate, setIncludePrivate, onSave, history }: {
+  verdict: VerdictLine[];
   report: Report | null;
   compare: Report[];
   deviceNotes: string;
@@ -32,7 +32,7 @@ export function ReportsTab({ st, report, compare, deviceNotes, setDeviceNotes, i
   const cmp = compare.map((c) => (includePrivate ? c : withoutPrivate(c)));
   return (
     <>
-      <Section title="Test report">
+      <Section title="Download a test report">
         <label className="block">
           Device notes (optional, typed by you; nothing is detected automatically)
           <textarea
@@ -48,13 +48,13 @@ export function ReportsTab({ st, report, compare, deviceNotes, setDeviceNotes, i
           downloads
         </label>
         {!r ? (
-          <p className="muted">Create an election (tab 1) to get a report.</p>
+          <p className="muted">Nothing to report yet: run a test, the security tests or a benchmark first.</p>
         ) : (
           <>
             <p>
               Outcome: <b className={r.outcome === "passed" ? "ok-text" : r.outcome === "failed" ? "bad-text" : ""}>{r.outcome}</b>
               <span className="muted">
-                {" "}· contains setup, every ballot, benchmark, aggregation stages and result, receipts, all attack results and the full console log
+                {" "}· contains the verdict, setup, every ballot, aggregation stages and result, receipts, security tests (with explanations), benchmarks, a glossary and the full console log
                 {compare.length > 1 && ` · plus a comparison of the ${compare.length} runs selected below`}
               </span>
             </p>
@@ -78,9 +78,7 @@ export function ReportsTab({ st, report, compare, deviceNotes, setDeviceNotes, i
         {err && <p className="bad-text">{err}</p>}
       </Section>
 
-      <Section title="All attacks">
-        <AttacksTable rows={st.attacks} showStage />
-      </Section>
+      <VerdictCard lines={verdict} />
 
       {history}
     </>

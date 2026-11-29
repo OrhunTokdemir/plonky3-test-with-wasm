@@ -235,6 +235,15 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
   if (r.benchmark?.length) {
     sheets.push({ name: "Benchmark", rows: [["Run", "Workers", "Ballots", "Wall ms", "Proofs/s", "Avg prove ms", "Avg verify ms"], ...r.benchmark.map((b): Cell[] => [b.label, b.workers, b.ballots, b.wallMs, b.proofsPerSec, b.proveAvgMs, b.verifyAvgMs])], widths: [12, 9, 9, 11, 10, 13, 13] });
   }
+  if (r.verdict?.length) {
+    sheets.splice(1, 0, { name: "Verdict", rows: [["", "Statement", "What it means"], ...r.verdict.map((v): Cell[] => [v.ok === null ? "not run" : v.ok ? "yes" : "NO", v.label, v.meaning])], widths: [9, 60, 100] });
+  }
+  if (r.suite?.tests.length) {
+    sheets.push({ name: "Security tests", rows: [["Test", "Variant", "We try", "Why it matters", "Expected", "Result", "ms", "Technical detail"], ...r.suite.tests.map((t): Cell[] => [t.title, t.variant, t.what, t.why, t.expected, t.status === "pass" ? "PASS (rejected)" : t.status === "fail" ? "FAIL (accepted)" : "ERROR", t.ms, t.detail])], widths: [32, 14, 50, 50, 30, 16, 9, 90] });
+  }
+  if (r.sweep?.length) {
+    sheets.push({ name: "Depth sweep", rows: [["Depth", "Voters", "Proving ms", "Aggregate ms", "Derive ms", "Verify ms", "Job ms", "Proof bytes", "Peak RAM KiB", "Verify"], ...r.sweep.map((x): Cell[] => [x.depth, x.voters, x.proveWallMs, x.aggregateMs, x.deriveMs, x.verifyMs, x.jobMs, x.proofBytes, x.peakRssKb, x.verify])], widths: [7, 8, 12, 13, 11, 10, 11, 12, 13, 12] });
+  }
   const oldAttacks = r.phases.flatMap((p) => (p.attacks ?? []).map((x): Cell[] => [p.name, x.attack, "", "", x.result]));
   if (r.attacks?.length || oldAttacks.length) {
     sheets.push({ name: "Attacks", rows: [["Stage", "Attack", "Expected", "Verdict", "Actual result"], ...(r.attacks ?? []).map((x): Cell[] => [x.stage, x.attack, x.expected, x.rejected == null ? "not finished" : x.rejected ? "rejected" : "ACCEPTED (vulnerability)", x.result]), ...oldAttacks], widths: [11, 46, 34, 22, 90] });

@@ -3,7 +3,11 @@
 // also kept as run history in localStorage and can be re-imported to compare runs.
 
 import { fmtBytes, fmtMs, hexDigest, stamp, stats, type Stats } from "./format";
-import { AGG_PV, NUM_CANDIDATES, type AppState, type AttackStage, type ServerInfo } from "./types";
+import { GLOSSARY } from "./glossary";
+import type { SuiteState } from "./suite";
+import { TESTS } from "./tests";
+import { AGG_PV, NUM_CANDIDATES, type AppState, type AttackStage, type BenchRow, type ServerInfo, type SweepRow, type TestStatus } from "./types";
+import { verdict as computeVerdict } from "./verdict";
 
 export const REPORT_SCHEMA = "voter-stark-report/v1";
 
@@ -21,6 +25,14 @@ export type PhaseReport = {
   /** Only in reports from the earlier UI. */
   attacks?: { attack: string; result: string }[];
   tally: number[];
+};
+
+export type SuiteReport = {
+  startedAt?: string;
+  depth?: number;
+  source?: string;
+  circuit: boolean;
+  tests: { id: string; group: string; title: string; variant: "pre-check" | "circuit alone" | ""; what: string; why: string; expected: string; status: TestStatus; detail: string; ms: number }[];
 };
 
 export type AttackReport = { stage: AttackStage; attack: string; expected: string; rejected: boolean | null; result: string; at: string };
@@ -41,6 +53,9 @@ export type Report = {
   phases: PhaseReport[];
   benchmark?: { label: string; workers: number; ballots: number; wallMs: number; proofsPerSec: number; proveAvgMs: number; verifyAvgMs: number }[];
   attacks?: AttackReport[];
+  verdict?: { ok: boolean | null; label: string; meaning: string }[];
+  suite?: SuiteReport;
+  sweep?: SweepRow[];
   aggregation?: {
     jobId: string;
     status: string;
@@ -65,7 +80,22 @@ export type Report = {
   log?: string[];
 };
 
-export function buildReport(st: AppState, opts: { id: string; server?: ServerInfo | null; deviceNotes?: string; includePrivate: boolean }): Report {
+function suiteReport(suite: SuiteState): SuiteReport {
+  const tests: SuiteReport["tests"] = [];
+  for (const t of TESTS) {
+    for (const [key, variant] of [[t.id, t.group === "batch" ? "pre-check" : ""], [`${t.id}:circuit`, "circuit alone"]] as const) {
+      const r = suite.results[key];
+      if (!r) continue;
+      tests.push({ id: key, group: t.group, title: t.title, variant, what: t.what, why: t.why, expected: t.expected, status: r.status, detail: r.detail, ms: r.ms });
+    }
+  }
+  return { startedAt: suite.startedAt ? new Date(suite.startedAt).toISOString() : undefined, depth: suite.depth, source: suite.source, circuit: suite.circuit, tests };
+}
+
+export function buildReport(
+  st: AppState,
+  opts: { id: string; server?: ServerInfo | null; deviceNotes?: string; includePrivate: boolean; suite?: SuiteState; benchmark?: BenchRow[]; sweep?: SweepRow[] },
+): Report {
   const e = st.election;
   const b = st.ballots;
   const rows = Object.values(b.rows).sort((x, y) => x.voter - y.voter);
@@ -106,10 +136,13 @@ export function buildReport(st: AppState, opts: { id: string; server?: ServerInf
     const rr = st.receipts;
     receipts = { checked: rr.filter((r) => r.ok !== null).length, passed: rr.filter((r) => r.ok).length, rows: rr.map(({ voter, vote, ms, ok }) => ({ voter, vote, ms, ok })) };
   }
+  const suite = opts.suite && Object.keys(opts.suite.results).length ? suiteReport(opts.suite) : undefined;
+  const bench = opts.benchmark ?? st.benchmark;
   const attacks: AttackReport[] = st.attacks.map((a) => ({ stage: a.stage, attack: a.attack, expected: a.expected, rejected: a.rejected, result: a.result, at: new Date(a.at).toISOString() }));
   const errors = st.log.filter((l) => l.level === "error" && l.stage !== "attacks").map((l) => `[${l.stage}] ${l.text}`);
   const breached = attacks.filter((a) => a.rejected === false);
   errors.push(...breached.map((a) => `attack ACCEPTED (vulnerability): [${a.stage}] ${a.attack}`));
+  for (const t of suite?.tests ?? []) if (t.status === "fail") errors.push(`security test FAILED (attack accepted): ${t.title}${t.variant ? ` (${t.variant})` : ""}`);
 
   const status = (done: boolean, started: boolean) => (done ? "done" : started ? "partial" : "not run");
   const steps: Report["steps"] = [
@@ -121,7 +154,7 @@ export function buildReport(st: AppState, opts: { id: string; server?: ServerInf
   const verified = aggregation?.verify === "Ok(())";
   const receiptsOk = !!receipts && receipts.passed === receipts.rows.length;
   const outcome: Report["outcome"] =
-    breached.length || errors.length || (aggregation?.verify && !verified) || (receipts && receipts.checked === receipts.rows.length && !receiptsOk)
+    breached.length || errors.length || suite?.tests.some((t) => t.status === "fail") || (aggregation?.verify && !verified) || (receipts && receipts.checked === receipts.rows.length && !receiptsOk)
       ? "failed"
       : verified && receiptsOk
         ? "passed"
@@ -139,8 +172,11 @@ export function buildReport(st: AppState, opts: { id: string; server?: ServerInf
     steps,
     ...(e ? { setup: { electionId: e.electionId, root: hexDigest(e.root), signatureBytes: e.rootSignature.length, setupMs: e.setupMs, leaves: Array.from({ length: e.voters }, (_, i) => hexDigest(e.leaves.slice(i * 8, i * 8 + 8))) } } : {}),
     phases,
-    ...(st.benchmark.length ? { benchmark: st.benchmark } : {}),
+    ...(bench.length ? { benchmark: bench } : {}),
     attacks,
+    verdict: computeVerdict(st, opts.suite),
+    ...(suite ? { suite } : {}),
+    ...(opts.sweep?.length ? { sweep: opts.sweep } : {}),
     aggregation,
     receipts,
     errors,
@@ -297,6 +333,10 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
     ["Receipts", r.receipts ? `${r.receipts.passed}/${r.receipts.rows.length} ok` : undefined],
   ])}${r.errors.length ? `<div class="errors">${r.errors.map((e) => `<p>${esc(e)}</p>`).join("")}</div>` : ""}</section>`);
 
+  if (r.verdict?.length) {
+    sections.push(`<section><h2>Verdict</h2><table>${r.verdict.map((v) => `<tr><td class="mark">${v.ok === null ? "–" : v.ok ? "✓" : "✗"}</td><td><b>${esc(v.label)}</b><br><span class="sub">${esc(v.meaning)}</span></td></tr>`).join("")}</table></section>`);
+  }
+
   if (r.deviceNotes || r.server) {
     sections.push(`<section><h2>Environment</h2>${r.deviceNotes ? `<h3>Device notes (user provided)</h3><p class="notes">${esc(r.deviceNotes)}</p>` : ""}${
       r.server
@@ -367,6 +407,16 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
     sections.push(`<section><h2>Per-voter receipt checks (browser, wasm)</h2><p>${r.receipts.passed}/${r.receipts.rows.length} voters found their own (nullifier, vote) under the receipt root.${r.receipts.tamperRejected != null ? ` Tampered vote with a valid path: ${r.receipts.tamperRejected ? "rejected ✓" : "NOT rejected ✗"}.` : ""}</p><details><summary>All receipts</summary>${table(["Voter", "Vote", "Check ms", "In aggregate"], r.receipts.rows.map((x) => [x.voter, x.vote, x.ms.toFixed(2), x.ok == null ? "not checked" : x.ok ? "✓" : "✗"]))}</details></section>`);
   }
 
+  if (r.suite?.tests.length) {
+    const st = r.suite.tests;
+    const pass = st.filter((t) => t.status === "pass").length;
+    sections.push(`<section><h2>Security tests</h2><p>${pass}/${st.length} checks passed (attack rejected) on a ${r.suite.source === "run" ? "Run-test" : "fresh test"} election${r.suite.depth ? ` of depth ${r.suite.depth}` : ""}.${st.some((t) => t.status === "fail") ? ' <b class="badtext">FAIL means the attack was accepted: a security bug.</b>' : ""}</p>${table(["Test", "We try", "Why it matters", "Expected", "Result", "Technical detail"], st.map((t) => [t.title + (t.variant ? ` (${t.variant})` : ""), t.what, t.why, t.expected, t.status === "pass" ? "PASS ✓ rejected" : t.status === "fail" ? "FAIL ✗ accepted" : "ERROR (not run)", t.detail]))}</section>`);
+  }
+
+  if (r.sweep?.length) {
+    sections.push(`<section><h2>Depth sweep</h2>${table(["Depth", "Voters", "Proving (browser)", "Aggregate", "Derive key", "Verify", "Whole job", "Proof size", "Peak RAM", "Verified"], r.sweep.map((x) => [x.depth, x.voters, fmtMs(x.proveWallMs), fmtMs(x.aggregateMs), fmtMs(x.deriveMs), fmtMs(x.verifyMs), fmtMs(x.jobMs), fmtBytes(x.proofBytes), x.peakRssKb ? fmtBytes(x.peakRssKb * 1024) : "–", x.verify]))}${barChart(r.sweep.map((x) => ({ label: `${x.voters} voters`, value: x.aggregateMs / 1000 })), "s aggregation", "#1d4ed8")}</section>`);
+  }
+
   if (r.attacks?.length) {
     const rej = r.attacks.filter((x) => x.rejected).length;
     sections.push(`<section><h2>Attacks (opt-in tampering)</h2><p>${rej}/${r.attacks.length} attacks rejected.${rej < r.attacks.length ? ' <b class="badtext">Rows marked ACCEPTED are vulnerabilities.</b>' : ""}</p>${table(["Stage", "Attack", "Expected", "Verdict", "Actual result"], r.attacks.map((x) => [x.stage, x.attack, x.expected, x.rejected == null ? "not finished" : x.rejected ? "rejected ✓" : "ACCEPTED ✗", x.result]))}</section>`);
@@ -376,6 +426,8 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
     const rows = compareRows(compare);
     sections.push(`<section><h2>Comparison</h2>${table(["Metric", ...compare.map((_, i) => `#${i + 1}`)], rows.map((x) => [x.metric, ...x.values.map((v) => v ?? "–")]))}</section>`);
   }
+
+  sections.push(`<section><h2>Glossary</h2><table class="kv">${Object.values(GLOSSARY).map((g) => `<tr><th>${esc(g.term)}</th><td>${esc(g.def)}</td></tr>`).join("")}</table></section>`);
 
   if (r.log?.length) sections.push(`<section><h2>Log</h2><details><summary>${r.log.length} lines</summary><pre>${esc(r.log.join("\n"))}</pre></details></section>`);
 
@@ -392,7 +444,7 @@ h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px;border-bott
 table{border-collapse:collapse;width:100%;margin:6px 0 10px;font-variant-numeric:tabular-nums}th,td{border:1px solid #e5e7eb;padding:4px 8px;text-align:left;vertical-align:top}thead th{background:#f9fafb}
 table.kv th{width:220px;background:#f9fafb;font-weight:500}td{word-break:break-word}
 .chart{font:11px ui-monospace,monospace;fill:#374151;max-width:100%}.notes{white-space:pre-wrap;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;padding:8px}
-.errors p,.badtext{color:#991b1b;margin:4px 0}pre{white-space:pre-wrap;font:12px/1.4 ui-monospace,monospace;background:#0f172a;color:#e2e8f0;padding:12px;border-radius:6px}
+.errors p,.badtext{color:#991b1b;margin:4px 0}td.mark{width:24px;text-align:center;font-weight:700}pre{white-space:pre-wrap;font:12px/1.4 ui-monospace,monospace;background:#0f172a;color:#e2e8f0;padding:12px;border-radius:6px}
 details summary{cursor:pointer;color:#2563eb;margin:6px 0}
 @media print{body{padding:0}details{display:block}details>summary{display:none}details[open] pre,details pre{max-height:none}section{break-inside:avoid-page}pre{background:#fff;color:#111;border:1px solid #ccc}}
 </style></head><body>

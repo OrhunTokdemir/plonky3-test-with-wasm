@@ -1,0 +1,94 @@
+// Security test catalog: every test tries to sneak something false past the system and must be
+// rejected. Plain-language texts are shown in the UI and the reports.
+
+export type BallotAttack =
+  | "tamperedProof" | "truncatedProof" | "wrongVote" | "outOfRangeVote" | "forgedNullifier" | "nonCanonicalNullifier"
+  | "notInTree" | "otherElection" | "otherDepth" | "replay" | "doubleVote";
+export type BatchAttack = "tamperedProof" | "wrongVote" | "duplicate" | "otherElection" | "wrongRoot" | "missingBallot";
+export type ReceiptAttack = "wrongVote" | "corruptPath" | "otherPath";
+
+export type TestGroup = "ballot" | "batch" | "aggregate" | "receipt";
+
+type Base = { id: string; title: string; what: string; why: string; expected: string; estS: number };
+export type TestDef =
+  | (Base & { group: "ballot"; kind: BallotAttack; afterVoting?: boolean })
+  | (Base & { group: "batch"; kind: BatchAttack; circuit: boolean })
+  | (Base & { group: "aggregate"; match: string })
+  | (Base & { group: "receipt"; kind: ReceiptAttack });
+
+export const GROUPS: { id: TestGroup; title: string; where: string; intro: string }[] = [
+  {
+    id: "ballot",
+    title: "Ballot box",
+    where: "your browser",
+    intro: "A single voter (or someone pretending to be one) submits a manipulated ballot. The ballot box must refuse it, and a refused ballot must not use up the real voter's vote.",
+  },
+  {
+    id: "batch",
+    title: "Aggregator: bad ballot in the batch",
+    where: "server",
+    intro: "Someone hands the aggregation server a batch that contains a bad ballot. No aggregate proof may come out of it. The server checks each ballot first (fast pre-check); with “also test the circuit alone” the same batch goes straight into the recursive circuit, which must reject it on its own.",
+  },
+  {
+    id: "aggregate",
+    title: "Aggregate proof: forged results",
+    where: "server",
+    intro: "After an honest aggregate exists, we try to pass off a modified proof or modified results (tally, roots, election id). The independent verifier must reject every one. All 9 run inside one aggregation job.",
+  },
+  {
+    id: "receipt",
+    title: "Receipts",
+    where: "your browser",
+    intro: "A voter checks their receipt against the aggregate. A receipt must only confirm the exact (nullifier, vote) that was counted.",
+  },
+];
+
+export const TESTS: TestDef[] = [
+  // Ballot box
+  { id: "b-tamper", group: "ballot", kind: "tamperedProof", title: "Tampered proof", what: "Change a single bit in the middle of a valid ballot proof.", why: "A proof must not survive any modification, or proofs could be forged by editing real ones.", expected: "Rejected: invalid proof.", estS: 2 },
+  { id: "b-truncate", group: "ballot", kind: "truncatedProof", title: "Cut-off proof", what: "Send only the first half of a valid proof.", why: "Malformed data must be refused cleanly, not crash the ballot box.", expected: "Rejected: malformed proof.", estS: 2 },
+  { id: "b-vote", group: "ballot", kind: "wrongVote", title: "Vote changed after proving", what: "Prove a vote for candidate 0, then submit the ballot as a vote for candidate 1.", why: "The vote is bound into the proof; changing it afterwards would let anyone flip votes in transit.", expected: "Rejected: invalid proof.", estS: 2 },
+  { id: "b-range", group: "ballot", kind: "outOfRangeVote", title: "Non-existent candidate", what: "Submit a valid proof but claim a vote for candidate 3 (only 0, 1, 2 exist).", why: "Votes for invalid options must never reach the tally.", expected: "Rejected: invalid vote.", estS: 2 },
+  { id: "b-nullifier", group: "ballot", kind: "forgedNullifier", title: "Fake nullifier", what: "Valid proof, but with a random nullifier instead of the voter's real one.", why: "Otherwise one voter could vote many times under made-up nullifiers.", expected: "Rejected: invalid proof.", estS: 2 },
+  { id: "b-canonical", group: "ballot", kind: "nonCanonicalNullifier", title: "Out-of-range number", what: "Send a nullifier containing a number larger than the field allows (≥ p).", why: "Two encodings of the same value could bypass the double-vote check.", expected: "Rejected before verification.", estS: 2 },
+  { id: "b-outsider", group: "ballot", kind: "notInTree", title: "Voter not on the list", what: "Someone with an unregistered secret builds a proof against a fake voter list.", why: "Only registered voters may vote.", expected: "Rejected: invalid proof (wrong root).", estS: 2 },
+  { id: "b-election", group: "ballot", kind: "otherElection", title: "Ballot from another election", what: "Submit a fully valid ballot that belongs to a different election (other registrar, other list).", why: "Ballots must not be reusable across elections.", expected: "Rejected: invalid proof.", estS: 4 },
+  { id: "b-depth", group: "ballot", kind: "otherDepth", title: "Ballot for a different tree size", what: "Submit a valid ballot from an election whose voter tree has another depth.", why: "The tree depth is signed; a proof for one depth must never pass as another.", expected: "Rejected: invalid proof (shape).", estS: 4 },
+  { id: "b-replay", group: "ballot", kind: "replay", afterVoting: true, title: "Replay a counted ballot", what: "Send an already accepted ballot a second time.", why: "Copying a ballot must not count it twice.", expected: "Rejected: double vote.", estS: 1 },
+  { id: "b-double", group: "ballot", kind: "doubleVote", afterVoting: true, title: "Vote twice", what: "A voter who already voted makes a brand-new proof for a different candidate.", why: "One person, one vote, even with a fresh valid proof.", expected: "Rejected: double vote.", estS: 2 },
+  // Aggregator
+  { id: "g-tamper", group: "batch", kind: "tamperedProof", circuit: true, title: "Tampered ballot in the batch", what: "Flip one bit in one ballot proof of the batch.", why: "A broken ballot must not be absorbed into a valid-looking aggregate.", expected: "Job fails: invalid ballot.", estS: 4 },
+  { id: "g-vote", group: "batch", kind: "wrongVote", circuit: true, title: "Changed vote in the batch", what: "Change the vote of one ballot in the batch after it was proven.", why: "Would shift the tally without anyone noticing.", expected: "Job fails: invalid ballot.", estS: 4 },
+  { id: "g-dup", group: "batch", kind: "duplicate", circuit: true, title: "Same ballot twice", what: "Replace one ballot with a copy of another, so one nullifier appears twice.", why: "Would count one voter twice in the final result.", expected: "Job fails: duplicate nullifier.", estS: 4 },
+  { id: "g-election", group: "batch", kind: "otherElection", circuit: true, title: "Foreign ballot in the batch", what: "Replace one ballot with a valid ballot from another election.", why: "Every counted ballot must belong to this election's voter list.", expected: "Job fails: invalid ballot.", estS: 5 },
+  { id: "g-root", group: "batch", kind: "wrongRoot", circuit: true, title: "Wrong voter list", what: "Send the batch claiming another election's voter-list root.", why: "The aggregate must be tied to the signed voter list.", expected: "Job fails: invalid ballots.", estS: 5 },
+  { id: "g-missing", group: "batch", kind: "missingBallot", circuit: false, title: "Missing ballot", what: "Send one ballot fewer than the election has voters.", why: "An incomplete batch must be refused before any work starts.", expected: "Refused by the API (wrong count).", estS: 2 },
+  // Aggregate proof
+  { id: "a-flip20", group: "aggregate", match: "(20%)", title: "Modified aggregate proof (20 %)", what: "Flip one bit at 20 % of the aggregate proof.", why: "The final proof must be tamper-evident everywhere.", expected: "Verifier rejects.", estS: 0 },
+  { id: "a-flip50", group: "aggregate", match: "(50%)", title: "Modified aggregate proof (50 %)", what: "Flip one bit in the middle of the aggregate proof.", why: "Same as above, another position.", expected: "Verifier rejects.", estS: 0 },
+  { id: "a-flip80", group: "aggregate", match: "(80%)", title: "Modified aggregate proof (80 %)", what: "Flip one bit at 80 % of the aggregate proof.", why: "Same as above, another position.", expected: "Verifier rejects.", estS: 0 },
+  { id: "a-flipend", group: "aggregate", match: "(end)", title: "Modified aggregate proof (end)", what: "Flip one bit near the end of the aggregate proof.", why: "Same as above, last part of the proof.", expected: "Verifier rejects.", estS: 0 },
+  { id: "a-tally", group: "aggregate", match: "tally inflated", title: "Inflated tally", what: "Claim one extra vote for candidate 0 with the real proof.", why: "The announced result must be exactly what was proven.", expected: "Verifier rejects.", estS: 0 },
+  { id: "a-rotate", group: "aggregate", match: "tally rotated", title: "Votes moved between candidates", what: "Shift votes between candidates, keeping the total the same.", why: "Catches result swaps that a simple total check would miss.", expected: "Verifier rejects.", estS: 0 },
+  { id: "a-receipt", group: "aggregate", match: "receipt root changed", title: "Different receipt root", what: "Claim a different receipt root with the real proof.", why: "Voters' receipts must refer to the ballots actually counted.", expected: "Verifier rejects.", estS: 0 },
+  { id: "a-root", group: "aggregate", match: "eligibility root changed", title: "Different voter list", what: "Claim the proof is for a different voter-list root.", why: "A result must not be re-labelled for another voter list.", expected: "Verifier rejects.", estS: 0 },
+  { id: "a-eid", group: "aggregate", match: "election id changed", title: "Different election id", what: "Claim the proof is for another election.", why: "A result must not be re-used for another election.", expected: "Verifier rejects.", estS: 0 },
+  // Receipts
+  { id: "r-vote", group: "receipt", kind: "wrongVote", title: "Receipt for another vote", what: "A voter checks a different vote than the one they cast, using their real receipt.", why: "A receipt must not 'confirm' a vote that was not counted (e.g. under coercion).", expected: "Not found in the aggregate.", estS: 1 },
+  { id: "r-path", group: "receipt", kind: "corruptPath", title: "Corrupted receipt", what: "Change one number in the voter's receipt path.", why: "Only an exact receipt may verify.", expected: "Not found in the aggregate.", estS: 1 },
+  { id: "r-other", group: "receipt", kind: "otherPath", title: "Someone else's receipt", what: "A voter uses another voter's receipt path for their own ballot.", why: "Receipts are personal; they must not be transferable.", expected: "Not found in the aggregate.", estS: 1 },
+];
+
+export const testById = (id: string) => TESTS.find((t) => t.id === id)!;
+
+export type SuitePreset = "quick" | "standard" | "full";
+export const SUITE_PRESETS: { id: SuitePreset; label: string; note: string }[] = [
+  { id: "quick", label: "Quick", note: "ballot box tests only (browser)" },
+  { id: "standard", label: "Standard", note: "all tests, server checks with the fast pre-check" },
+  { id: "full", label: "Full", note: "all tests, and every aggregator test also against the circuit alone" },
+];
+
+export function presetSelection(p: SuitePreset): { ids: string[]; circuit: boolean } {
+  if (p === "quick") return { ids: TESTS.filter((t) => t.group === "ballot").map((t) => t.id), circuit: false };
+  return { ids: TESTS.map((t) => t.id), circuit: p === "full" };
+}

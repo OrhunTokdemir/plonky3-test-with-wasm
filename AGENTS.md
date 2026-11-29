@@ -2,20 +2,74 @@
 
 Context for AI coding agents working in this repo. Read `README.md` for the full picture.
 
-## What this is
+## What this project is for
 
-A proof of concept for zero-knowledge, post-quantum voter-eligibility proofs. It uses Plonky3
-uni-stark with hiding FRI and Poseidon2 over BabyBear, plus an ML-DSA-65 signed root.
+A research proof of concept for **private, post-quantum online voting eligibility**. It answers
+three questions:
 
-- Ballots are proven and verified **in the browser** (wasm, Web Workers).
-- The voter tree has a runtime depth `d` (1–5, default 3), chosen in the GUI and signed by the
-  registrar with the root. All `2^d` ballot proofs are **recursively aggregated natively** into
-  one proof, as a background job started from Next.js.
-- Each voter checks their own `(nullifier, vote)` against the aggregate's `receipt_root` using a
-  Merkle receipt path.
+1. Can a registered voter prove "I am on the voter list and have not voted yet" **without revealing
+   who they are**, using only hash-based (post-quantum) cryptography, fast enough to run in an
+   ordinary browser?
+2. Can all ballots of an election be compressed into **one proof** that anyone can verify: the
+   right voter list, the right election, no double votes, a correct tally?
+3. Can each voter check that **their own** vote was counted, without seeing anyone else's?
 
-**Current focus:** recursive aggregation and per-voter receipt verification, and their
-browser integration.
+It is **not audited and not for real elections**. The cryptography is Plonky3 STARKs (uni-stark
+with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, and ML-DSA-65
+(FIPS 204) signatures. There are no elliptic curves or factoring, hence post-quantum.
+
+## How it works (roles and flow)
+
+1. **Registrar.** Gives each of the `2^d` voters a secret and builds a Poseidon2 Merkle tree
+   whose leaves are `H(secret)`; the depth `d` is 1–5, default 3. It signs
+   `(election_id, depth, root)` with ML-DSA-65.
+2. **Voter (browser, wasm).** Proves in zero knowledge "my leaf is in the signed tree" and
+   publishes a nullifier `H(secret, election_id)` and a vote. The proof reveals nothing else.
+3. **Ballot box (browser worker).** Verifies each ballot STARK against the signed root and
+   depth, rejects a nullifier it has already seen, and tallies.
+4. **Aggregator (native server job).** Verifies all `2^d` ballot STARKs *inside* a recursive
+   circuit. It outputs one aggregate proof of
+   `(eligibility_root, election_id, receipt_root, tally)`, plus a Merkle receipt path per ballot.
+5. **Anyone.** Verifies the aggregate with a verifier key derived independently from the circuit.
+6. **Each voter.** Checks their own `(nullifier, vote)` against `receipt_root` with their
+   receipt path.
+7. **Optional: Ethereum.** `chain/` stores the aggregate proof permanently on Ethereum: SSTORE2
+   data contracts, plus a `ProofRegistry` keyed by receipt root.
+
+## Components
+
+| Part | What it does | Runs where |
+|---|---|---|
+| `src/` (crate `voter_stark`) | Merkle tree, ballot AIR and STARK, registrar, ballot box, receipts, proof storage. Aggregation is behind feature `aggregation`. | library |
+| `src/bin/aggregator.rs` | JSON stdin→stdout aggregation service used by the web app | server, native |
+| `src/main.rs` | CLI demo of the whole flow, including attacks | native |
+| `wasm/` | wasm-bindgen wrapper (`Election`, `prove_ballot`, `verify_receipt`), built **without** `aggregation` | browser |
+| `web/` | Next.js test bench (below), Web Workers, the background aggregation job API | browser + Node server |
+| `chain/` | Stores aggregate proofs on Ethereum (Foundry contracts + `voter-chain` CLI); see `chain/README.md` | Ethereum / anvil |
+
+### What the web app is for
+
+`web/` is a **test bench**, not a voting product. It has four sections:
+- **Run test:** walks through one election in 4 guided steps (setup → ballots → aggregate →
+  receipts and verdict). Each step explains what happens and what it proves.
+- **Security tests:** a checklist suite of 29 attacks (34 checks with the circuit-only variants)
+  that try to sneak false data past the ballot box, the aggregator, the aggregate verifier and the
+  receipt check. Each must be rejected.
+- **Benchmarks:** browser proving with 1 vs N workers, and a depth sweep of aggregation time and
+  memory.
+- **Reports:** HTML, Excel and JSON reports, run history, comparison.
+
+### Current state and focus
+
+- Done: runtime tree depth; recursive aggregation; per-voter receipts; the web test bench with
+  the security suite, benchmarks and reports; aggregate-proof storage on Ethereum.
+- Focus: clarity of the web test bench and test coverage of the attack surface.
+- Non-goals and simplifications:
+  - no anonymous network layer;
+  - the demo generates every voter secret in one browser;
+  - 3 candidates;
+  - the batch size equals the voter count `2^d`;
+  - not audited.
 
 ## Map
 
@@ -46,22 +100,42 @@ browser integration.
 - `web/public/worker.js`: worker commands `ping`, `setup`, `prove`, `submit`, `checkProof`, `tally`,
   `checkReceipt` (replies `found`; never put a result in the reply's `ok` field, which is the
   protocol status).
-- `web/app/page.tsx`: tabs **1 Setup · 2 Ballots · 3 Aggregation · 4 Reports**, a "Run all" button
-  and one shared console docked at the bottom. Plain tables; color only for ✓/✗. Pieces:
-  - `web/app/lib/stages.ts`: one `Session` (coordinator worker holding the wasm `Election` for the
-    whole session, accepted ballots, cached foreign elections). Independent actions:
-    `createElection`, `proveAll`, `benchmark`, `ballotAttack`, `aggregate`/`followAggregate`/`loadJob`
-    (background job, polling with retries), `batchAttack`, `checkReceipts`, `receiptAttack`.
+- `web/app/page.tsx`: the header (sections **Run test · Security tests · Benchmarks · Reports**,
+  glossary, Auto/Light/Dark theme), one collapsed console docked at the bottom, and three
+  independent `Session`s:
+  - run: the guided election;
+  - suite: the security tests' own depth-1 election;
+  - bench: throwaway elections.
+
+  Only one action runs at a time across all three. Pieces:
+  - `web/app/lib/stages.ts`: a `Session` is a coordinator worker holding the wasm `Election`,
+    plus the accepted ballots and cached foreign elections. Actions:
+    - `createElection`, `proveAll`;
+    - `aggregate`/`followAggregate`/`loadJob` (background job, polling with retries);
+    - `checkReceipts`;
+    - attacks `ballotAttack`/`batchAttack`/`receiptAttack`, which return the graded `AttackRow`;
+    - `benchmark`, `depthSweep`.
+
     `action()` runs one at a time and logs failures. State is `AppState` (`lib/types.ts`).
-  - `web/app/lib/attacks.ts`: attack catalog (ballot, batch and receipt attacks; aggregate attacks
-    come from the aggregator). Every attack must be rejected; an accepted one is shown as a
-    vulnerability.
+  - `web/app/lib/tests.ts`: the security test catalog (id, group, title, what we try, why it
+    matters, expected), plus presets Quick, Standard and Full.
+  - `web/app/lib/suite.ts`: `runSuite` sets up prerequisites (election, honest ballots, honest
+    aggregate with `aggregateAttacks`), runs the selected tests and grades each one:
+    PASS = rejected, FAIL = accepted (a vulnerability), ERROR = could not run.
+  - `web/app/lib/verdict.ts`: the summary verdict lines. `lib/estimates.ts`: measured time/RAM
+    per depth, used for every estimate. `lib/glossary.ts`: plain-language terms.
   - `web/app/lib/workers.ts`: `call()` (rejects on worker crash/termination), `fetchJson`, `step()`.
   - `web/app/lib/report.ts`: report schema `voter-stark-report/v1`, HTML report (self-contained,
     embeds its JSON for re-import), history (localStorage), import, comparison rows.
   - `web/app/lib/xlsx.ts`: dependency-free `.xlsx` writer (stored zip + SpreadsheetML).
-  - `web/app/components/*`: `SetupTab`, `BallotsTab`, `AggregationTab`, `ReportsTab`,
-    `ConsolePanel`, `AttacksTable`, `HistoryCard`, `ServerCard` (`ServerLine`), `ui.tsx`.
+  - `web/app/components/`:
+    - `RunWizard` + `run/*Step.tsx`, `SecurityTests`, `Benchmarks`, `ReportsTab`, `HistoryCard`;
+    - `VerdictCard`, `Explainer` (+ `Status`), `Term` + `GlossaryPanel`, `ThemeSwitch`;
+    - `ConsolePanel`, `ServerCard`, `ui.tsx`.
+
+    Styling is in `app/globals.css`: high-contrast light and dark tokens (`data-theme` on
+    `<html>`, applied before paint by `layout.tsx`). Status is always shown as a word plus an
+    icon.
 - `tests/negative.rs`: 15 ballot tests (default depth). `tests/depth.rs`: 5 runtime-depth tests.
   `tests/aggregation.rs`: 12 aggregation tests (they share one aggregate and serialize heavy
   work through a mutex), plus `--ignored` slow ones at depths 1 and 4.
@@ -79,6 +153,7 @@ cargo run --release [-- <depth>]           # CLI demo incl. aggregation (default
 cd web && npm run wasm                     # wasm-pack build into web/public/pkg
 cd web && npm run aggregator               # cargo build --release --bin aggregator
 cd web && npm run dev
+cd chain && forge test && cargo test --release   # Ethereum proof storage (needs Foundry)
 ```
 
 Always build and test with `--release`; recursion is unusably slow in debug.
@@ -130,14 +205,21 @@ Always build and test with `--release`; recursion is unusably slow in debug.
     failure, and can load any job by id. Never let one failed poll abort a multi-minute run.
 - Reports: HTML, Excel and JSON downloads built client-side from the run state. Device info is
   only what the user types into "Device notes"; the privacy toggle strips notes and server info.
-  History keeps the last 20 reports in localStorage (without logs). Reports include setup (root,
-  leaves), the benchmark table and every attack row (`attacks[]`); the schema stays
+  History keeps the last 20 reports in localStorage (without logs). Reports include the verdict,
+  setup (root, leaves), the security suite with what/why/expected per test (`suite`), the
+  benchmark and depth sweep (`sweep`), a glossary appendix and the merged log. The schema stays
   `voter-stark-report/v1` (new fields are optional, so older reports still import).
+- Time and memory estimates come from `web/app/lib/estimates.ts`; re-measure and update them
+  when the circuits or FRI parameters change.
   The aggregate goes to `proofs/aggregate-<receipt-root>.bin`, each ballot to
   `proofs/ballots/<nullifier>.bin` (`proof_store` format, with the root signature embedded).
 - The job runner (and `/api/info`'s `git` call) strips `LD_PRELOAD` before spawning children. Editor extensions inject Node
   addons that crash it.
 - `web/public/pkg/` is generated; never edit it by hand.
+- Next 16.4's CLI stops `next dev` with an upgrade advisory when it detects an AI agent in the
+  environment (`experimental.agentUpgrade`, default `security`). Upgrading Next is the user's
+  decision; to keep a dev server running from an agent shell, start it without the agent env
+  variables (e.g. `env -u AI_AGENT -u CLAUDECODE … npx next dev`).
 
 ## Known gaps and next ideas
 

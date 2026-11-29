@@ -1,0 +1,20 @@
+// Plain-language definitions, shown on hover/tap (<Term>), in the glossary panel and the HTML report.
+
+export const GLOSSARY = {
+  voterList: { term: "Voter list (Merkle tree)", def: "All registered voters, stored as a hash tree. Each voter is one leaf; the tree has 2^depth leaves." },
+  root: { term: "Merkle root", def: "One 256-bit fingerprint of the whole voter list. Changing any voter changes the root." },
+  leaf: { term: "Leaf", def: "A voter's entry in the list: the hash H(secret) of a secret only that voter knows." },
+  signedRoot: { term: "Signed root", def: "The registrar signs (election id, tree depth, root) with ML-DSA-65, a post-quantum signature, so nobody can swap the voter list." },
+  ballotProof: { term: "Ballot proof (STARK)", def: "A zero-knowledge proof made in the voter's browser: 'my leaf is in the signed list, and this nullifier and vote belong to me'. It reveals nothing else." },
+  nullifier: { term: "Nullifier", def: "H(secret, election id): a voter's one-time tag. Same voter, same election → same nullifier, so a second vote is detected without revealing who voted." },
+  ballotBox: { term: "Ballot box", def: "Checks each incoming ballot proof, refuses a nullifier it has already seen, and keeps the running tally." },
+  aggregate: { term: "Aggregate proof", def: "One proof, made on the server, that verifies all ballot proofs inside a recursive circuit and states the voter-list root, election id, receipt root and tally." },
+  verifierKey: { term: "Verifier key", def: "Derived independently from the circuit description. Anyone can rebuild it and check the aggregate without trusting the server." },
+  receipt: { term: "Receipt", def: "A voter's Merkle path proving their own (nullifier, vote) is inside the aggregate, under the receipt root. Shows nothing about other voters." },
+  receiptRoot: { term: "Receipt root", def: "Fingerprint of all counted (nullifier, vote) pairs, fixed inside the aggregate proof." },
+  tally: { term: "Tally", def: "Votes per candidate (3 candidates). The aggregate proves it is the sum of the counted ballots." },
+  precheck: { term: "Pre-check vs circuit", def: "The server first verifies every ballot natively (fast pre-check). The recursive circuit checks everything again; tests can skip the pre-check to prove the circuit alone also rejects bad input." },
+  depth: { term: "Tree depth", def: "Number of levels of the voter tree: depth d gives 2^d voters. It is signed with the root; proofs for one depth never verify for another." },
+} as const;
+
+export type TermKey = keyof typeof GLOSSARY;

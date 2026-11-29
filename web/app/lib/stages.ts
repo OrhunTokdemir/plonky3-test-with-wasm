@@ -1,14 +1,14 @@
 // The stages of the demo, each an independent async action on a `Session`:
 //   setup (registrar + Merkle tree, wasm) → ballots (prove + verify, wasm workers)
 //   → aggregation (native, background server job) → receipts (wasm),
-// plus the opt-in attacks of lib/attacks.ts. Actions mutate `S.state` and call `S.notify()`.
+// plus the attacks of the security test suite (lib/tests.ts, run by lib/suite.ts) and the
+// benchmarks. Actions mutate `S.state` and call `S.notify()`.
 
-import type { BallotAttack, BatchAttack, ReceiptAttack } from "./attacks";
-import { BALLOT_ATTACKS, BATCH_ATTACKS, RECEIPT_ATTACKS } from "./attacks";
+import { TESTS, type BallotAttack, type BatchAttack, type ReceiptAttack } from "./tests";
 import { fmtMs } from "./format";
 import {
   AGG_PV, FIELD_P, NUM_CANDIDATES, emptyBallots, type AggResult, type AppState, type AttackRow, type AttackStage,
-  type BenchRow, type JobState, type LogLevel, type Stage,
+  type BenchRow, type JobState, type LogLevel, type Stage, type SweepRow,
 } from "./types";
 import { CancelledError, HttpError, call, errText, fetchJson, sleep, spawn, step, terminate } from "./workers";
 
@@ -83,6 +83,10 @@ function release(S: Session, w: Worker) {
 }
 
 const ok = (result: string) => result === "Ok(())";
+function info(group: "ballot" | "batch" | "receipt", kind: string) {
+  const t = TESTS.find((x) => x.group === group && "kind" in x && x.kind === kind)!;
+  return { label: t.title, expected: t.expected };
+}
 const short = (s: string, n = 160) => (s.length > n ? s.slice(0, n) + "…" : s);
 const voteFor = (pattern: string, voter: number) => (pattern === "zero" ? 0 : pattern === "random" ? Math.floor(Math.random() * NUM_CANDIDATES) : voter % NUM_CANDIDATES);
 
@@ -168,10 +172,8 @@ export async function proveAll(S: Session, workers: number, pattern: string) {
   log(S, "ballots", `done: ${todo.length} ballot(s) in ${fmtMs(b.wallMs)} (${((todo.length / b.wallMs) * 1000).toFixed(2)} proofs/s); tally ${b.tally.map((x, c) => `c${c}=${x}`).join(" ")}`);
 }
 
-/** 1 worker vs N workers, each in a throwaway election of the current depth. */
-export async function benchmark(S: Session, workers: number) {
-  const depth = S.state.election?.depth;
-  if (!depth) throw new Error("create an election first");
+/** 1 worker vs N workers, each in a throwaway election of the given depth. */
+export async function benchmark(S: Session, workers: number, depth: number) {
   const rows: BenchRow[] = [];
   for (const n of workers > 1 ? [1, workers] : [1]) {
     checkCancel(S);
@@ -279,11 +281,11 @@ async function submitAttack(S: Session, b: { nullifier: ArrayLike<number>; vote:
 // ---------------------------------------------------------------------------------------------
 // Ballot attacks (client side, against the wasm ballot box)
 
-export async function ballotAttack(S: Session, kind: BallotAttack, voter: number) {
+export async function ballotAttack(S: Session, kind: BallotAttack, voter: number): Promise<AttackRow> {
   const e = S.state.election;
   if (!e || !S.coord) throw new Error("create an election first");
-  const info = BALLOT_ATTACKS.find((a) => a.kind === kind)!;
-  const row = startAttack(S, "ballots", `${info.label} (voter ${voter})`, info.expected);
+  const t = info("ballot", kind);
+  const row = startAttack(S, "ballots", `${t.label} (voter ${voter})`, t.expected);
   try {
     let result: string;
     switch (kind) {
@@ -354,6 +356,7 @@ export async function ballotAttack(S: Session, kind: BallotAttack, voter: number
     }
     finishAttack(S, row, !result.includes("Ok(())"), result);
     if (result.startsWith("Ok(())")) S.state.ballots.tally = (await call(S.coord, { cmd: "tally" })).tally;
+    return row;
   } catch (err) {
     row.rejected = null;
     row.result = `could not run: ${errText(err)}`;
@@ -433,7 +436,7 @@ function newJob(jobId: string, purpose: JobState["purpose"]): JobState {
 }
 
 /** Honest aggregate of all accepted ballots, then every voter's receipt check. */
-export async function aggregate(S: Session, opts: { aggregateAttacks: boolean }) {
+export async function aggregate(S: Session, opts: { aggregateAttacks: boolean; receipts?: boolean }): Promise<AggResult> {
   const e = S.state.election;
   if (!e) throw new Error("create an election first");
   const ballots = batchFromData(S);
@@ -441,11 +444,11 @@ export async function aggregate(S: Session, opts: { aggregateAttacks: boolean })
   if (!started.ok) throw new Error(`start aggregation job: HTTP ${started.status}: ${started.error}`);
   S.state.agg = { ...newJob(started.jobId, "aggregate"), ballotBoxTally: S.state.ballots.tally };
   S.state.receipts = undefined;
-  await followAggregate(S, opts.aggregateAttacks);
+  return followAggregate(S, opts.aggregateAttacks, opts.receipts ?? true);
 }
 
 /** Poll the honest aggregate job (also used by "Resume job"), then check receipts. */
-export async function followAggregate(S: Session, withAttacks = false) {
+export async function followAggregate(S: Session, withAttacks = false, receipts = true): Promise<AggResult> {
   const agg = S.state.agg;
   if (!agg) throw new Error("no aggregation job to follow");
   const body = await step(`poll job ${agg.jobId}`, () => pollJob(S, agg, "aggregation"));
@@ -458,7 +461,28 @@ export async function followAggregate(S: Session, withAttacks = false) {
     finishAttack(S, row, a.rejected, a.detail);
   }
   if (withAttacks && !r.attacks?.length) log(S, "attacks", "server ran no forged-aggregate checks (aggregator binary too old? run npm run aggregator)", "warn");
-  if (S.state.election && !agg.loaded) await checkReceipts(S);
+  if (receipts && S.state.election && !agg.loaded) await checkReceipts(S);
+  return r;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Depth sweep: for each depth, a fresh election, all ballots, one aggregate (no receipts).
+
+export async function depthSweep(S: Session, depths: number[], workers: number, onRow: (row: SweepRow) => void) {
+  for (const depth of depths) {
+    checkCancel(S);
+    log(S, "aggregation", `depth sweep: depth ${depth} (${2 ** depth} voters)`);
+    await createElection(S, depth);
+    await proveAll(S, workers, "roundrobin");
+    if (!Object.values(S.state.ballots.rows).every((x) => ok(x.result))) throw new Error(`depth ${depth}: not every ballot was accepted`);
+    const r = await aggregate(S, { aggregateAttacks: false, receipts: false });
+    const agg = S.state.agg!;
+    onRow({
+      depth, voters: 2 ** depth, proveWallMs: S.state.ballots.wallMs ?? 0, aggregateMs: r.aggregateMs, deriveMs: r.deriveMs, verifyMs: r.verifyMs,
+      jobMs: agg.startedAt && agg.finishedAt ? agg.finishedAt - agg.startedAt : r.aggregateMs + r.deriveMs + r.verifyMs,
+      proofBytes: r.proofBytes, peakRssKb: r.peakRssKb, verify: r.verify,
+    });
+  }
 }
 
 /** Load any server job by id (e.g. after a page reload). Receipts only if this tab still has the ballots. */
@@ -479,11 +503,11 @@ export async function loadJob(S: Session, jobId: string) {
 // ---------------------------------------------------------------------------------------------
 // Batch attacks (server side): a bad batch must make the job fail.
 
-export async function batchAttack(S: Session, kind: BatchAttack, k: number, skipPrechecks: boolean) {
+export async function batchAttack(S: Session, kind: BatchAttack, k: number, skipPrechecks: boolean): Promise<AttackRow> {
   const e = S.state.election;
   if (!e) throw new Error("create an election first");
-  const info = BATCH_ATTACKS.find((a) => a.kind === kind)!;
-  const row = startAttack(S, "batch", `${info.label} (k=${k}${skipPrechecks ? ", native pre-checks skipped" : ""})`, skipPrechecks ? "recursive circuit rejects" : info.expected);
+  const t = info("batch", kind);
+  const row = startAttack(S, "batch", `${t.label} (ballot ${k}${skipPrechecks ? ", circuit alone" : ""})`, skipPrechecks ? "the recursive circuit rejects" : t.expected);
   try {
     let ballots: Batch = batchFromData(S);
     let root = e.root;
@@ -512,13 +536,14 @@ export async function batchAttack(S: Session, kind: BatchAttack, k: number, skip
     const started = await submitJob(S, "attacks", { root, rootSignature: e.rootSignature, electionId: e.electionId, depth: e.depth, ballots, skipPrechecks });
     if (!started.ok) {
       finishAttack(S, row, true, `rejected by the API (HTTP ${started.status}): ${started.error}`);
-      return;
+      return row;
     }
     const job = newJob(started.jobId, "attack");
     S.state.attackJob = job;
     const body = await step(`poll attack job ${job.jobId}`, () => pollJob(S, job, "attacks"));
     if (body.status === "error") finishAttack(S, row, true, `job failed: ${body.error}`);
     else finishAttack(S, row, false, `job SUCCEEDED and produced an aggregate (${body.result?.verify})`);
+    return row;
   } catch (err) {
     row.result = `could not run: ${errText(err)}`;
     throw err;
@@ -553,12 +578,12 @@ export async function checkReceipts(S: Session) {
   }
 }
 
-export async function receiptAttack(S: Session, kind: ReceiptAttack, voter: number) {
+export async function receiptAttack(S: Session, kind: ReceiptAttack, voter: number): Promise<AttackRow> {
   const r = S.state.agg?.result;
   const e = S.state.election;
   if (!r || !e) throw new Error("no finished aggregate");
-  const info = RECEIPT_ATTACKS.find((a) => a.kind === kind)!;
-  const row = startAttack(S, "receipts", `${info.label} (voter ${voter})`, info.expected);
+  const t = info("receipt", kind);
+  const row = startAttack(S, "receipts", `${t.label} (voter ${voter})`, t.expected);
   const b = S.data[voter];
   const root = r.statement.slice(AGG_PV.RECEIPT_ROOT, AGG_PV.RECEIPT_ROOT + 8);
   let vote = b.vote;
@@ -571,6 +596,10 @@ export async function receiptAttack(S: Session, kind: ReceiptAttack, voter: numb
     await call(w, { cmd: "ping" });
     const res = await call(w, { cmd: "checkReceipt", nullifier: b.nullifier, vote, path, receiptRoot: root });
     finishAttack(S, row, !res.found, res.found ? "verify_receipt returned true" : "verify_receipt returned false (not in aggregate)");
+    return row;
+  } catch (err) {
+    row.result = `could not run: ${errText(err)}`;
+    throw err;
   } finally {
     release(S, w);
   }
