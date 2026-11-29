@@ -8,13 +8,14 @@ import { HistoryCard } from "./components/HistoryCard";
 import { ReportsTab } from "./components/ReportsTab";
 import { RunWizard, type RunStep } from "./components/RunWizard";
 import { SecurityTests } from "./components/SecurityTests";
+import { ServerJobPanel } from "./components/ServerJobPanel";
 import { ServerLine } from "./components/ServerCard";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { Spinner } from "./components/ui";
 import { buildReport, HISTORY_MAX, loadHistory, saveHistory, type Report } from "./lib/report";
 import {
-  action, aggregate, benchmark, cancel, checkReceipts, createElection, depthSweep, followAggregate, loadJob, log, newSession, proveAll,
-  type Session,
+  action, aggregate, beaconStopJobs, benchmark, cancel, checkReceipts, createElection, depthSweep, followAggregate, jobOptions, loadJob, log,
+  newSession, onJobsChanged, proveAll, runningJobs, stopJob, updateServerJob, type Session,
 } from "./lib/stages";
 import { emptySuite, runSuite, type SuiteState } from "./lib/suite";
 import { emptyState, type ServerInfo, type Stage } from "./lib/types";
@@ -35,7 +36,7 @@ const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: "bench", label: "Benchmarks", hint: "Measure browser proving and server aggregation" },
   { id: "reports", label: "Reports", hint: "Download results, compare runs" },
 ];
-type Prefs = { depth: number; workers: number; pattern: string; deviceNotes: string; includePrivate: boolean; mode: Mode };
+type Prefs = { depth: number; workers: number; pattern: string; deviceNotes: string; includePrivate: boolean; mode: Mode; keepAlive: boolean };
 
 function readPrefs(): Partial<Prefs> {
   try {
@@ -58,6 +59,7 @@ export default function Home() {
   const [deviceNotes, setDeviceNotes] = useState("");
   const [includePrivate, setIncludePrivate] = useState(true);
   const [mode, setMode] = useState<Mode>("run");
+  const [keepAlive, setKeepAlive] = useState(false);
   const [step, setStep] = useState<RunStep>(0);
   const [glossary, setGlossary] = useState(false);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
@@ -96,6 +98,7 @@ export default function Home() {
     if (typeof p.deviceNotes === "string") setDeviceNotes(p.deviceNotes);
     if (typeof p.includePrivate === "boolean") setIncludePrivate(p.includePrivate);
     if (p.mode && MODES.some((m) => m.id === p.mode)) setMode(p.mode);
+    if (typeof p.keepAlive === "boolean") setKeepAlive(p.keepAlive);
     setHistory(loadHistory());
     setPrefsLoaded(true);
     fetchJson("/api/info")
@@ -112,11 +115,22 @@ export default function Home() {
   useEffect(() => {
     if (!prefsLoaded) return;
     try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, workers, pattern, deviceNotes, includePrivate, mode } satisfies Prefs));
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, workers, pattern, deviceNotes, includePrivate, mode, keepAlive } satisfies Prefs));
     } catch {
       // Private mode or blocked storage: settings just aren't remembered.
     }
-  }, [prefsLoaded, depth, workers, pattern, deviceNotes, includePrivate, mode]);
+  }, [prefsLoaded, depth, workers, pattern, deviceNotes, includePrivate, mode, keepAlive]);
+
+  // Server jobs: re-render on changes; stop them when the page closes (unless kept alive).
+  useEffect(() => {
+    jobOptions.keepAlive = keepAlive;
+  }, [keepAlive]);
+  useEffect(() => onJobsChanged(notify), [notify]);
+  useEffect(() => {
+    window.addEventListener("pagehide", beaconStopJobs);
+    return () => window.removeEventListener("pagehide", beaconStopJobs);
+  }, []);
+  const jobs = runningJobs();
 
   const busyLabel = R.state.busy ?? T.state.busy ?? B.state.busy;
   const busy = busyLabel !== null;
@@ -255,6 +269,25 @@ export default function Home() {
         </nav>
         <ServerLine info={server} error={serverErr} />
       </header>
+
+      {jobs.map((j) => (
+        <ServerJobPanel
+          key={j.jobId}
+          job={j}
+          keepAlive={j.keepAlive ?? keepAlive}
+          onStop={async () => {
+            const m = await stopJob(j.jobId);
+            log(R, "server", `job ${j.jobId.slice(0, 8)} (pid ${j.pid ?? "–"}): ${m}`, "warn");
+            return m;
+          }}
+          onExtend={(min) => updateServerJob(j.jobId, { extendMinutes: min }).then(() => log(R, "server", `job ${j.jobId.slice(0, 8)}: time limit extended by ${min} min`)).catch((x) => log(R, "server", errText(x), "error"))}
+          onNoLimit={() => updateServerJob(j.jobId, { noLimit: true }).then(() => log(R, "server", `job ${j.jobId.slice(0, 8)}: time limit removed`, "warn")).catch((x) => log(R, "server", errText(x), "error"))}
+          onKeepAlive={(on) => {
+            setKeepAlive(on);
+            updateServerJob(j.jobId, { keepAlive: on }).catch((x) => log(R, "server", errText(x), "error"));
+          }}
+        />
+      ))}
 
       <main className="content">
         {mode === "run" && (

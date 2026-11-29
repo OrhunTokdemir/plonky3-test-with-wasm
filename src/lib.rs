@@ -16,6 +16,7 @@ pub mod aggregate;
 pub mod air;
 pub mod ballot;
 pub mod hash;
+pub mod package;
 pub mod proof_store;
 pub mod receipts;
 pub mod registry;

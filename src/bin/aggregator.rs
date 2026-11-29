@@ -19,9 +19,17 @@
 //! - `aggregateAttacks`: after the honest verify, also try to verify forged aggregates (flipped
 //!   proof bytes, edited statements). Results go to `attacks: [{ name, rejected, detail }]`.
 //!
-//! `rootSignature` is the registrar's ML-DSA-65 signature over `(electionId, depth, root)`. It is stored
-//! in each ballot file, not checked here (this service has no registrar key); whoever loads a file
-//! checks it against their pinned key with `proof_store::verify_file`.
+//! - `registrarKey`: the registrar's encoded ML-DSA-65 public key (1952 bytes). When present, the
+//!   signed root is verified against it before any proving (also with `skipPrechecks`), and the job
+//!   fails if the signature does not match `(electionId, depth, root)`. The web app always sends it.
+//!
+//! `rootSignature` is the registrar's ML-DSA-65 signature over `(electionId, depth, root)`. It is also
+//! stored in each ballot file; whoever loads a file checks it against their pinned key with
+//! `proof_store::verify_file`.
+//!
+//! Parent watchdog (Unix): the binary exits by itself within about a second if its parent process
+//! (the Next.js server) disappears, so a crashed or `kill -9`ed server cannot leave a heavy
+//! aggregation running. Set `AGGREGATOR_NO_PARENT_WATCH=1` to disable it for manual runs.
 //!
 //! Progress goes to stderr; lines starting with `stage: ` name the current step, and the web
 //! app's job runner shows them in the GUI.
@@ -60,6 +68,8 @@ struct Request {
     skip_prechecks: bool,
     #[serde(default)]
     aggregate_attacks: bool,
+    #[serde(default)]
+    registrar_key: Option<Vec<u8>>,
 }
 
 #[derive(Serialize)]
@@ -100,7 +110,32 @@ struct Response {
     attacks: Vec<AttackResult>,
 }
 
+/// Exit when the parent process goes away (we get re-parented, so `parent_id` changes).
+#[cfg(unix)]
+fn watch_parent() {
+    if std::env::var_os("AGGREGATOR_NO_PARENT_WATCH").is_some() {
+        return;
+    }
+    let parent = std::os::unix::process::parent_id();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if std::os::unix::process::parent_id() != parent {
+                // Not `eprintln!`: with the parent gone, stderr is usually a broken pipe and
+                // `eprintln!` would panic (killing only this thread) instead of exiting.
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "stage: parent process {parent} is gone; stopping the aggregation");
+                std::process::exit(143);
+            }
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn watch_parent() {}
+
 fn main() {
+    watch_parent();
     let response = run().unwrap_or_else(|error| Response {
         error: Some(error),
         ..Default::default()
@@ -133,6 +168,13 @@ fn run() -> Result<Response, String> {
         signature: Signature::<MlDsa65>::try_from(req.root_signature.as_slice())
             .map_err(|_| "malformed root signature")?,
     };
+    if let Some(key) = &req.registrar_key {
+        eprintln!("stage: checking registrar signature");
+        let vk = voter_stark::package::decode_key(key).ok_or("malformed registrar key")?;
+        if !signed.verify(&vk) {
+            return Err("registrar signature does not match (election id, depth, root)".into());
+        }
+    }
     let ballots = req
         .ballots
         .into_iter()

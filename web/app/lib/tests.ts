@@ -6,17 +6,27 @@ export type BallotAttack =
   | "notInTree" | "otherElection" | "otherDepth" | "replay" | "doubleVote";
 export type BatchAttack = "tamperedProof" | "wrongVote" | "duplicate" | "otherElection" | "wrongRoot" | "missingBallot";
 export type ReceiptAttack = "wrongVote" | "corruptPath" | "otherPath";
+export type PackageAttack =
+  | "alteredRoot" | "rogueRegistrar" | "otherRegistrar" | "otherElection" | "otherDepth" | "flippedSignature" | "truncatedSignature"
+  | "wrongPath" | "swappedSecret" | "serverSignature";
 
-export type TestGroup = "ballot" | "batch" | "aggregate" | "receipt";
+export type TestGroup = "package" | "ballot" | "batch" | "aggregate" | "receipt";
 
 type Base = { id: string; title: string; what: string; why: string; expected: string; estS: number };
 export type TestDef =
+  | (Base & { group: "package"; kind: PackageAttack; server?: boolean })
   | (Base & { group: "ballot"; kind: BallotAttack; afterVoting?: boolean })
   | (Base & { group: "batch"; kind: BatchAttack; circuit: boolean })
   | (Base & { group: "aggregate"; match: string })
   | (Base & { group: "receipt"; kind: ReceiptAttack });
 
 export const GROUPS: { id: TestGroup; title: string; where: string; intro: string }[] = [
+  {
+    id: "package",
+    title: "Voter checks the registrar's root",
+    where: "your browser (the voter's device)",
+    intro: "Before proving, a voter's device must be sure the voter list (Merkle root) it proves against really comes from the registrar. The registrar publishes its key fingerprint and the election id on a trusted channel; the device checks the ML-DSA-65 signature over (election id, depth, root) and that its own registration is in that signed list. Each test hands the device a manipulated election package; it must refuse to prove.",
+  },
   {
     id: "ballot",
     title: "Ballot box",
@@ -44,6 +54,17 @@ export const GROUPS: { id: TestGroup; title: string; where: string; intro: strin
 ];
 
 export const TESTS: TestDef[] = [
+  // Voter checks the registrar's root
+  { id: "v-root", group: "package", kind: "alteredRoot", title: "Altered voter-list root", what: "Change one number of the Merkle root in the package, keep the registrar's real signature.", why: "Otherwise a man in the middle could make voters prove against a different voter list.", expected: "Device refuses: signature does not match.", estS: 1 },
+  { id: "v-rogue", group: "package", kind: "rogueRegistrar", title: "Fake registrar with its own key", what: "An attacker copies the voter's (public) leaf into their own voter list full of fake voters, signs it with their own key and ships that key in the package. Signature and membership both check out.", why: "This is ballot stuffing with a fake list. Only comparing the key with the published fingerprint reveals it.", expected: "Device refuses: not the published registrar key.", estS: 2 },
+  { id: "v-otherreg", group: "package", kind: "otherRegistrar", title: "Another registrar's signed root", what: "A root genuinely signed by a different registrar, presented as signed by ours.", why: "A valid signature by someone else must not count as our registrar's.", expected: "Device refuses: signature does not match.", estS: 3 },
+  { id: "v-eid", group: "package", kind: "otherElection", title: "Package for another election", what: "The same signed root, but the package claims another election id.", why: "A voter list must not be reused for a different election.", expected: "Device refuses: wrong election (and the signature covers the id).", estS: 1 },
+  { id: "v-depth", group: "package", kind: "otherDepth", title: "Different tree depth", what: "The same root and signature, but the package claims a different tree depth.", why: "The depth is signed; it decides which proof shape is valid.", expected: "Device refuses: signature does not match.", estS: 1 },
+  { id: "v-sigflip", group: "package", kind: "flippedSignature", title: "Modified signature", what: "Flip one bit of the registrar's ML-DSA-65 signature.", why: "A signature must not survive any change.", expected: "Device refuses: signature does not match.", estS: 1 },
+  { id: "v-sigtrunc", group: "package", kind: "truncatedSignature", title: "Cut-off signature", what: "Send only the first half of the signature.", why: "Malformed data must be refused cleanly, not crash the device.", expected: "Device refuses: malformed signature.", estS: 1 },
+  { id: "v-path", group: "package", kind: "wrongPath", title: "Path from another voter list", what: "The genuine signed root, but the voter gets a Merkle path from a different tree.", why: "The voter must confirm their own registration is under the signed root before voting.", expected: "Device refuses: not in the signed voter list.", estS: 3 },
+  { id: "v-swap", group: "package", kind: "swappedSecret", title: "Someone else's secret", what: "The genuine package and path, but paired with another voter's secret.", why: "A credential only works at its own place in the signed list.", expected: "Device refuses: not in the signed voter list.", estS: 1 },
+  { id: "v-server", group: "package", kind: "serverSignature", server: true, title: "Forged signature sent to the server", what: "Send the aggregation server the honest ballots with a modified registrar signature.", why: "The server must also refuse to aggregate for a voter list the registrar did not sign.", expected: "Job fails: registrar signature does not match.", estS: 3 },
   // Ballot box
   { id: "b-tamper", group: "ballot", kind: "tamperedProof", title: "Tampered proof", what: "Change a single bit in the middle of a valid ballot proof.", why: "A proof must not survive any modification, or proofs could be forged by editing real ones.", expected: "Rejected: invalid proof.", estS: 2 },
   { id: "b-truncate", group: "ballot", kind: "truncatedProof", title: "Cut-off proof", what: "Send only the first half of a valid proof.", why: "Malformed data must be refused cleanly, not crash the ballot box.", expected: "Rejected: malformed proof.", estS: 2 },
@@ -61,7 +82,7 @@ export const TESTS: TestDef[] = [
   { id: "g-vote", group: "batch", kind: "wrongVote", circuit: true, title: "Changed vote in the batch", what: "Change the vote of one ballot in the batch after it was proven.", why: "Would shift the tally without anyone noticing.", expected: "Job fails: invalid ballot.", estS: 4 },
   { id: "g-dup", group: "batch", kind: "duplicate", circuit: true, title: "Same ballot twice", what: "Replace one ballot with a copy of another, so one nullifier appears twice.", why: "Would count one voter twice in the final result.", expected: "Job fails: duplicate nullifier.", estS: 4 },
   { id: "g-election", group: "batch", kind: "otherElection", circuit: true, title: "Foreign ballot in the batch", what: "Replace one ballot with a valid ballot from another election.", why: "Every counted ballot must belong to this election's voter list.", expected: "Job fails: invalid ballot.", estS: 5 },
-  { id: "g-root", group: "batch", kind: "wrongRoot", circuit: true, title: "Wrong voter list", what: "Send the batch claiming another election's voter-list root.", why: "The aggregate must be tied to the signed voter list.", expected: "Job fails: invalid ballots.", estS: 5 },
+  { id: "g-root", group: "batch", kind: "wrongRoot", circuit: true, title: "Wrong voter list", what: "Send the batch claiming another election's voter-list root.", why: "The aggregate must be tied to the signed voter list.", expected: "Job fails: registrar signature does not match (circuit alone: invalid ballots).", estS: 5 },
   { id: "g-missing", group: "batch", kind: "missingBallot", circuit: false, title: "Missing ballot", what: "Send one ballot fewer than the election has voters.", why: "An incomplete batch must be refused before any work starts.", expected: "Refused by the API (wrong count).", estS: 2 },
   // Aggregate proof
   { id: "a-flip20", group: "aggregate", match: "(20%)", title: "Modified aggregate proof (20 %)", what: "Flip one bit at 20 % of the aggregate proof.", why: "The final proof must be tamper-evident everywhere.", expected: "Verifier rejects.", estS: 0 },
@@ -83,12 +104,12 @@ export const testById = (id: string) => TESTS.find((t) => t.id === id)!;
 
 export type SuitePreset = "quick" | "standard" | "full";
 export const SUITE_PRESETS: { id: SuitePreset; label: string; note: string }[] = [
-  { id: "quick", label: "Quick", note: "ballot box tests only (browser)" },
+  { id: "quick", label: "Quick", note: "voter-device and ballot box tests only (browser)" },
   { id: "standard", label: "Standard", note: "all tests, server checks with the fast pre-check" },
   { id: "full", label: "Full", note: "all tests, and every aggregator test also against the circuit alone" },
 ];
 
 export function presetSelection(p: SuitePreset): { ids: string[]; circuit: boolean } {
-  if (p === "quick") return { ids: TESTS.filter((t) => t.group === "ballot").map((t) => t.id), circuit: false };
+  if (p === "quick") return { ids: TESTS.filter((t) => t.group === "ballot" || (t.group === "package" && !t.server)).map((t) => t.id), circuit: false };
   return { ids: TESTS.map((t) => t.id), circuit: p === "full" };
 }

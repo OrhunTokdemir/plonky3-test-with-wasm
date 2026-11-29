@@ -1,14 +1,17 @@
 //! wasm-bindgen wrapper around `voter_stark` for in-browser benchmarking.
 //!
 //! `Election` is the registrar + ballot box (lives in one coordinator worker).
-//! `prove_ballot` is stateless so any number of workers can prove in parallel.
+//! `prove_ballot_signed` is stateless so any number of workers can prove in parallel. It is the
+//! voter's device: it first checks that the election package (root, signature, registrar key,
+//! own path) really comes from the registrar, and refuses to prove otherwise.
 //! Timing is done in JS with `performance.now()`; `std::time::Instant` panics on wasm32.
 
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
 use voter_stark::air::{NUM_CANDIDATES, Witness, public_values};
 use voter_stark::ballot::{Ballot, BallotBox};
 use voter_stark::hash::{DIGEST, Digest, F, hash_leaf, nullifier};
-use voter_stark::receipts::{decode_path, verify_receipt as check_receipt};
+use voter_stark::package::{check_election_package as check_package, encode_key, prove_with_package};
+use voter_stark::receipts::{decode_path, encode_path, verify_receipt as check_receipt};
 use voter_stark::registry::{Registrar, SignedRoot, Voter};
 use voter_stark::stark::{deserialize, prove_eligibility, serialize, verify_eligibility_at};
 use voter_stark::tree::{DEFAULT_DEPTH, MAX_DEPTH, MIN_DEPTH, MerkleTree, depth_supported};
@@ -19,7 +22,9 @@ const ELECTION_ID: u32 = 2026;
 #[wasm_bindgen]
 pub struct Election {
     voters: Vec<Voter>,
+    tree: MerkleTree,
     signed: SignedRoot,
+    registrar_key: Vec<u8>,
     ballot_box: BallotBox,
 }
 
@@ -31,12 +36,14 @@ impl Election {
     pub fn new(depth: u32) -> Result<Election, JsError> {
         let depth = checked_depth(depth)?;
         let registrar = Registrar::new();
-        let (voters, _tree, signed) = registrar.register_with_depth(ELECTION_ID, depth);
+        let (voters, tree, signed) = registrar.register_with_depth(ELECTION_ID, depth);
         let ballot_box = BallotBox::new(signed.clone(), &registrar.verifying_key())
             .map_err(|e| JsError::new(&format!("{e:?}")))?;
         Ok(Election {
             voters,
+            tree,
             signed,
+            registrar_key: encode_key(&registrar.verifying_key()),
             ballot_box,
         })
     }
@@ -55,6 +62,20 @@ impl Election {
             .iter()
             .flat_map(|v| hash_leaf(&v.secret).map(|x| x.as_canonical_u32()))
             .collect()
+    }
+
+    /// The registrar's ML-DSA-65 public key (1952 bytes). Public: voters compare its fingerprint
+    /// with the one the registrar publishes.
+    pub fn registrar_key(&self) -> Vec<u8> {
+        self.registrar_key.clone()
+    }
+
+    /// Voter `index`'s Merkle path, `encode_path` format (`9 * depth` u32s). Handed to that voter.
+    pub fn path(&self, index: usize) -> Result<Vec<u32>, JsError> {
+        if index >= self.tree.num_leaves() {
+            return Err(JsError::new("voter index out of range"));
+        }
+        Ok(encode_path(&self.tree.path(index)))
     }
 
     pub fn election_id(&self) -> u32 {
@@ -136,8 +157,112 @@ impl ProvedBallot {
     }
 }
 
-/// Voter side: rebuild the depth-`depth` tree from the secrets and prove eligibility for voter
-/// `index`.
+/// Voter device: does this election package really come from the registrar, and is my own
+/// registration in its signed voter list? Returns `Ok(())` or `Err(<reason>)` as text, never throws
+/// on bad data (so a hostile package is a clean refusal). Comparing the key fingerprint and the
+/// election id with the published ones is done by the caller.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn check_election_package(
+    election_id: u32,
+    depth: u32,
+    root: &[u32],
+    signature: &[u8],
+    registrar_key: &[u8],
+    secret: &[u32],
+    path: &[u32],
+) -> String {
+    let (Ok(root), Ok(secret)) = (to_digest(root), to_digest(secret)) else {
+        return "Err(NonCanonical)".into();
+    };
+    let Some(path) = decode_path(path) else {
+        return "Err(NotInVoterList)".into();
+    };
+    match check_package(election_id, depth, &root, signature, registrar_key, &secret, &path) {
+        Ok(_) => "Ok(())".into(),
+        Err(e) => format!("Err({e:?})"),
+    }
+}
+
+/// Voter device: check the election package (see `check_election_package`), then prove a ballot
+/// whose public root is the registrar's signed root. Throws `refused: Err(..)` on a bad package.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn prove_ballot_signed(
+    election_id: u32,
+    depth: u32,
+    root: &[u32],
+    signature: &[u8],
+    registrar_key: &[u8],
+    secret: &[u32],
+    path: &[u32],
+    vote: u32,
+) -> Result<ProvedBallot, JsError> {
+    let root = to_digest(root)?;
+    let secret = to_digest(secret)?;
+    let path = decode_path(path).ok_or_else(|| JsError::new("refused: Err(NotInVoterList)"))?;
+    let (nf, proof) =
+        prove_with_package(election_id, depth, &root, signature, registrar_key, &secret, &path, vote)
+            .map_err(|e| JsError::new(&e))?;
+    Ok(ProvedBallot {
+        nullifier: nf.map(|x| x.as_canonical_u32()).to_vec(),
+        proof: serialize(&proof),
+    })
+}
+
+/// A complete election package signed by a *new, rogue* registrar over a voter list built from
+/// `leaves` (flattened `2^depth x 8`). Security tests only: an attacker who copies a real voter's
+/// public leaf into their own list can produce a package whose signature and membership checks
+/// pass; only comparing the key fingerprint with the published one catches it.
+#[wasm_bindgen]
+pub struct RoguePackage {
+    root: Vec<u32>,
+    signature: Vec<u8>,
+    key: Vec<u8>,
+    paths: Vec<u32>,
+}
+
+#[wasm_bindgen]
+impl RoguePackage {
+    #[wasm_bindgen(getter)]
+    pub fn root(&self) -> Vec<u32> {
+        self.root.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn signature(&self) -> Vec<u8> {
+        self.signature.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn key(&self) -> Vec<u8> {
+        self.key.clone()
+    }
+    /// All voters' paths, flattened (`2^depth x 9·depth`).
+    #[wasm_bindgen(getter)]
+    pub fn paths(&self) -> Vec<u32> {
+        self.paths.clone()
+    }
+}
+
+#[wasm_bindgen]
+pub fn rogue_package(leaves: &[u32], election_id: u32, depth: u32) -> Result<RoguePackage, JsError> {
+    let d = checked_depth(depth)?;
+    if leaves.len() != (DIGEST << d) {
+        return Err(JsError::new("leaves must be 2^depth x 8 u32s"));
+    }
+    let leaves: Vec<Digest> = leaves.chunks(DIGEST).map(to_digest).collect::<Result<_, _>>()?;
+    let tree = MerkleTree::new(&leaves);
+    let rogue = Registrar::new();
+    let signed = rogue.sign_root(election_id, d, tree.root());
+    Ok(RoguePackage {
+        root: signed.root.map(|x| x.as_canonical_u32()).to_vec(),
+        signature: signed.signature.encode().to_vec(),
+        key: encode_key(&rogue.verifying_key()),
+        paths: (0..leaves.len()).flat_map(|i| encode_path(&tree.path(i))).collect(),
+    })
+}
+
+/// Demo shortcut (not used by the web app any more): rebuild the depth-`depth` tree from *all*
+/// secrets and prove eligibility for voter `index` without checking any signature.
 #[wasm_bindgen]
 pub fn prove_ballot(
     secrets: &[u32],

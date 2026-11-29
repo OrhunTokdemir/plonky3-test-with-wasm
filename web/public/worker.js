@@ -1,9 +1,28 @@
 // Module worker: loads the wasm once, then runs commands from the page.
 // Each worker has its own wasm instance; timings use performance.now() around the wasm call only.
-import init, { Election, prove_ballot, verify_receipt, min_depth, max_depth, default_depth } from "/pkg/voter_stark_wasm.js";
+import init, {
+  Election, prove_ballot, prove_ballot_signed, check_election_package, rogue_package, verify_receipt, min_depth, max_depth, default_depth,
+} from "/pkg/voter_stark_wasm.js";
 
 const ready = init();
 let election = null;
+
+/** SHA-256 of the registrar's public key, as the hex fingerprint the registrar publishes. */
+async function fingerprint(key) {
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(key)));
+  return Array.from(h, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * The voter device's checks before proving: is this election package really from the registrar
+ * whose key fingerprint and election id were published, and is my own registration in its signed
+ * voter list? Returns "Ok(())" or "Err(<reason>)".
+ */
+async function checkPackage(pkg, pinned, secret, path) {
+  if ((await fingerprint(pkg.registrarKey)) !== pinned.fingerprint) return "Err(NotOfficialRegistrar)";
+  if (pkg.electionId !== pinned.electionId) return "Err(WrongElection)";
+  return check_election_package(pkg.electionId, pkg.depth, pkg.root, new Uint8Array(pkg.rootSignature), new Uint8Array(pkg.registrarKey), secret, path);
+}
 
 self.onmessage = async ({ data: msg }) => {
   try {
@@ -19,16 +38,52 @@ self.onmessage = async ({ data: msg }) => {
       case "setup":
         election?.free();
         election = new Election(msg.depth);
+        {
+          const registrarKey = Array.from(election.registrar_key());
+          out = {
+            secrets: election.secrets(), leaves: election.leaves(), electionId: election.election_id(), depth: election.depth(),
+            root: Array.from(election.root()), rootSignature: Array.from(election.root_signature()),
+            registrarKey, fingerprint: await fingerprint(registrarKey),
+            paths: Array.from({ length: 2 ** election.depth() }, (_, i) => Array.from(election.path(i))),
+          };
+        }
+        break;
+      case "checkPackage":
+        // `raw`: only the cryptographic part (signature + membership), without the published-key checks.
         out = {
-          secrets: election.secrets(), leaves: election.leaves(), electionId: election.election_id(), depth: election.depth(),
-          root: Array.from(election.root()), rootSignature: Array.from(election.root_signature()),
+          result: await checkPackage(msg.pkg, msg.pinned, msg.secret, msg.path),
+          raw: check_election_package(msg.pkg.electionId, msg.pkg.depth, msg.pkg.root, new Uint8Array(msg.pkg.rootSignature), new Uint8Array(msg.pkg.registrarKey), msg.secret, msg.path),
         };
         break;
       case "prove": {
+        // Voter device: refuses (reply `refused`) unless the package checks out; then proves
+        // against the registrar's signed root.
+        const check = await checkPackage(msg.pkg, msg.pinned, msg.secret, msg.path);
+        if (check !== "Ok(())") {
+          out = { refused: check };
+          break;
+        }
+        const p = msg.pkg;
+        const b = prove_ballot_signed(p.electionId, p.depth, p.root, new Uint8Array(p.rootSignature), new Uint8Array(p.registrarKey), msg.secret, msg.path, msg.vote);
+        out = { nullifier: b.nullifier, proof: b.proof };
+        b.free();
+        transfer = [out.proof.buffer];
+        break;
+      }
+      case "proveUnchecked": {
+        // Attacker's modified software: no package checks, tree rebuilt from the given secrets.
         const b = prove_ballot(msg.secrets, msg.electionId, msg.depth, msg.index, msg.vote);
         out = { nullifier: b.nullifier, proof: b.proof };
         b.free();
         transfer = [out.proof.buffer];
+        break;
+      }
+      case "roguePackage": {
+        const r = rogue_package(msg.leaves, msg.electionId, msg.depth);
+        const per = 9 * msg.depth;
+        const paths = Array.from(r.paths);
+        out = { root: Array.from(r.root), rootSignature: Array.from(r.signature), registrarKey: Array.from(r.key), paths: Array.from({ length: paths.length / per }, (_, i) => paths.slice(i * per, (i + 1) * per)) };
+        r.free();
         break;
       }
       case "submit":

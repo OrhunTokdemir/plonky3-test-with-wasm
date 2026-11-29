@@ -2,7 +2,7 @@
 // honest aggregate), runs each test, and grades it: PASS = the attack was rejected.
 
 import { AGG_SECONDS, proveSeconds } from "./estimates";
-import { aggregate, ballotAttack, batchAttack, createElection, log, proveAll, receiptAttack, type Session } from "./stages";
+import { aggregate, ballotAttack, batchAttack, createElection, log, packageAttack, proveAll, receiptAttack, type Session } from "./stages";
 import { TESTS, type TestDef } from "./tests";
 import type { AttackRow, TestResult } from "./types";
 import { CancelledError, errText } from "./workers";
@@ -30,10 +30,13 @@ export function suiteSeconds(ids: string[], circuit: boolean, depth: number, wor
   const sel = TESTS.filter((t) => ids.includes(t.id));
   let s = freshElection ? 2 : 0;
   for (const t of sel) s += t.estS + (t.group === "batch" && circuit && t.circuit ? t.estS : 0);
-  if (sel.some((t) => t.group !== "ballot" || (t.group === "ballot" && t.afterVoting))) s += proveSeconds(depth, workers);
+  if (sel.some(needsVotes)) s += proveSeconds(depth, workers);
   if (sel.some((t) => t.group === "aggregate" || t.group === "receipt")) s += (AGG_SECONDS[depth] ?? 400) + 3;
   return s;
 }
+
+/** Tests that need every voter's honest ballot first. */
+const needsVotes = (t: TestDef) => (t.group === "ballot" ? !!t.afterVoting : t.group === "package" ? !!t.server : true);
 
 export function summarize(suite: SuiteState) {
   const rs = Object.values(suite.results);
@@ -82,12 +85,14 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
     out.depth = e.depth;
     log(S, "attacks", `security tests: ${resultKeys(opts.ids, opts.circuit).length} checks on election ${e.electionId} (depth ${e.depth})`);
 
-    // 2. Ballot tests that need no cast vote, against a voter who has not voted (if any).
+    // 2. Voter-device package tests, then ballot tests that need no cast vote, against a voter
+    //    who has not voted (if any).
     const target = Array.from({ length: e.voters }, (_, v) => v).find((v) => !accepted().includes(v)) ?? 0;
+    for (const t of tests) if (t.group === "package" && !t.server) await run(t.id, () => packageAttack(S, t.kind, target));
     for (const t of tests) if (t.group === "ballot" && !t.afterVoting) await run(t.id, () => ballotAttack(S, t.kind, target));
 
     // 3. Honest ballots, if anything below needs them.
-    const later = tests.filter((t) => t.group !== "ballot" || t.afterVoting);
+    const later = tests.filter(needsVotes);
     if (later.length && accepted().length < e.voters) {
       log(S, "attacks", "security tests: casting the honest ballots needed by the remaining tests");
       try {
@@ -101,6 +106,7 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
     }
     const voted = accepted()[0] ?? 0;
     for (const t of tests) if (t.group === "ballot" && t.afterVoting) await run(t.id, () => ballotAttack(S, t.kind, voted));
+    for (const t of tests) if (t.group === "package" && t.server) await run(t.id, () => packageAttack(S, t.kind, voted));
 
     // 4. Bad batches.
     const k = e.voters > 1 ? 1 : 0;

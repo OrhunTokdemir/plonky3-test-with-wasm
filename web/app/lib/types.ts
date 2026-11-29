@@ -14,11 +14,21 @@ export type ElectionState = {
   secrets: number[];
   /** Flattened Merkle leaves H(secret) (2^depth x 8). */
   leaves: number[];
+  /** Registrar's ML-DSA-65 public key (1952 bytes), part of the election package. */
+  registrarKey: number[];
+  /** SHA-256 of `registrarKey` (hex): what the registrar publishes on a trusted channel. */
+  fingerprint: string;
+  /** Each voter's Merkle path (`9 * depth` u32s), handed only to that voter. */
+  paths: number[][];
   setupMs: number;
   createdAt: number;
 };
 
-export type BallotRow = { voter: number; vote: number; worker: number; proveMs: number; verifyMs: number; kib: number; result: string };
+export type BallotRow = {
+  voter: number; vote: number; worker: number; proveMs: number; verifyMs: number; kib: number; result: string;
+  /** The voter device's check of the election package before proving: "Ok(())" or the refusal. */
+  rootCheck?: string;
+};
 
 export type BallotsState = {
   rows: Record<number, BallotRow>;
@@ -70,13 +80,19 @@ export type JobState = {
   elapsedMs: number;
   retries: number;
   error?: string;
+  /** OS process id of the aggregator on the server, while it runs. */
+  pid?: number;
+  /** Server time limit (ms from start; null = none) and the resulting deadline. */
+  limitMs?: number | null;
+  deadlineAt?: number | null;
+  keepAlive?: boolean;
 };
 
 export type AggState = JobState & { ballotBoxTally: number[]; loaded?: boolean; result?: AggResult };
 
 export type ReceiptRow = { voter: number; vote: number; ok: boolean | null; ms: number };
 
-export type AttackStage = "ballots" | "batch" | "aggregate" | "receipts";
+export type AttackStage = "ballots" | "batch" | "aggregate" | "receipts" | "package";
 export type AttackRow = {
   id: number;
   at: number;

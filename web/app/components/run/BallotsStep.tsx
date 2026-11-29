@@ -1,5 +1,6 @@
 "use client";
 
+import { refusalText } from "../../lib/stages";
 import { fmtEstimate, proveSeconds } from "../../lib/estimates";
 import { fmtMs, stats } from "../../lib/format";
 import type { AppState } from "../../lib/types";
@@ -21,6 +22,8 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
   const b = st.ballots;
   const rows = Object.values(b.rows).sort((x, y) => x.voter - y.voter);
   const accepted = rows.filter((r) => r.result === "Ok(())").length;
+  const rootOk = rows.filter((r) => r.rootCheck === "Ok(())").length;
+  const refused = rows.filter((r) => r.rootCheck && r.rootCheck !== "Ok(())");
   const remaining = e.voters - accepted;
   const prove = stats(rows.map((r) => r.proveMs));
   const verify = stats(rows.map((r) => r.verifyMs));
@@ -32,7 +35,10 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
         where={`Your browser: ${workers} Web Worker${workers === 1 ? "" : "s"} prove in parallel, a separate worker acts as the ballot box`}
         time={fmtEstimate(proveSeconds(e.depth, workers))}
       >
-        Every voter creates a <Term k="ballotProof">ballot proof</Term>: &quot;my leaf is in the signed voter list&quot;, plus a{" "}
+        First, each voter&apos;s device checks its <Term k="electionPackage">election package</Term>: the{" "}
+        <Term k="registrarKey">registrar key</Term> matches the published <Term k="fingerprint">fingerprint</Term>, the ML-DSA-65 signature matches
+        (election id, depth, root), and the voter&apos;s own leaf is in that signed list. Only then does it create a{" "}
+        <Term k="ballotProof">ballot proof</Term>: &quot;my leaf is in the signed voter list&quot;, plus a{" "}
         <Term k="nullifier">nullifier</Term> and their vote, without revealing which leaf is theirs. The{" "}
         <Term k="ballotBox">ballot box</Term> verifies each proof and refuses anyone who already voted.
       </Explainer>
@@ -69,6 +75,15 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
             {b.wallMs != null && rows.length > 0 && <> in {fmtMs(b.wallMs)} ({((rows.length / b.wallMs) * 1000).toFixed(2)} proofs per second on {b.workers} worker{b.workers === 1 ? "" : "s"})</>}.
             {b.tally.length > 0 && <> Tally so far: {b.tally.map((n, c) => `candidate ${c}: ${n}`).join(", ")}.</>}
           </p>
+          {rows.length > 0 && (
+            <p className="summary-line">
+              {refused.length === 0 ? (
+                <Status kind="pass">✓ {rootOk} of {rows.length} voter devices checked the registrar&apos;s signature and found their own registration in the signed voter list before proving</Status>
+              ) : (
+                <Status kind="fail">✗ {refused.length} voter device(s) refused to prove: {refusalText(refused[0].rootCheck!)}</Status>
+              )}
+            </p>
+          )}
           {prove && (
             <p className="muted">
               Proving took {fmtMs(prove.avg)} on average (fastest {fmtMs(prove.min)}, slowest {fmtMs(prove.max)}); verifying {fmtMs(verify?.avg)}; each proof is {kib?.avg.toFixed(1)} KiB.
@@ -80,6 +95,7 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
                 <tr>
                   <th className="num">voter</th>
                   <th className="num">vote</th>
+                  <th>registrar root</th>
                   <th className="num">worker</th>
                   <th className="num">prove time</th>
                   <th className="num">verify time</th>
@@ -94,13 +110,14 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
                     return (
                       <tr key={i}>
                         <td className="num">{i}</td>
-                        <td colSpan={6} className="muted">{b.proving.includes(i) ? <><Spinner /> proving…</> : "waiting"}</td>
+                        <td colSpan={7} className="muted">{b.proving.includes(i) ? <><Spinner /> proving…</> : "waiting"}</td>
                       </tr>
                     );
                   return (
                     <tr key={i}>
                       <td className="num">{r.voter}</td>
                       <td className="num">{r.vote}</td>
+                      <td>{r.rootCheck === "Ok(())" ? <Status kind="pass">checked ✓</Status> : r.rootCheck ? <Status kind="fail">refused</Status> : <span className="muted">–</span>}</td>
                       <td className="num">{r.worker}</td>
                       <td className="num">{fmtMs(r.proveMs)}</td>
                       <td className="num">{fmtMs(r.verifyMs)}</td>

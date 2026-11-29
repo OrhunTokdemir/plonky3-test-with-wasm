@@ -228,7 +228,7 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
   if (r.setup) {
     sheets.unshift({ name: "Setup", rows: [
       ["Field", "Value"], ["Election id", r.setup.electionId], ["Tree depth", r.settings.depth], ["Voters", r.settings.voters], ["Merkle root", r.setup.root],
-      ["Signature bytes", r.setup.signatureBytes], ["Setup ms", r.setup.setupMs], [], ["Voter", "Leaf H(secret)"], ...r.setup.leaves.map((l, i): Cell[] => [i, l]),
+      ["Signature bytes", r.setup.signatureBytes], ["Registrar key fingerprint", r.setup.registrarFingerprint ?? ""], ["Setup ms", r.setup.setupMs], [], ["Voter", "Leaf H(secret)"], ...r.setup.leaves.map((l, i): Cell[] => [i, l]),
     ], widths: [16, 72] });
     sheets.unshift(sheets.splice(1, 1)[0]); // keep Summary first
   }

@@ -49,7 +49,7 @@ export type Report = {
   server?: ServerInfo;
   outcome: "passed" | "failed" | "incomplete";
   steps: { step: string; status: string; durationMs: number | null; error?: string }[];
-  setup?: { electionId: number; root: string; signatureBytes: number; setupMs: number; leaves: string[] };
+  setup?: { electionId: number; root: string; signatureBytes: number; registrarFingerprint?: string; setupMs: number; leaves: string[] };
   phases: PhaseReport[];
   benchmark?: { label: string; workers: number; ballots: number; wallMs: number; proofsPerSec: number; proveAvgMs: number; verifyAvgMs: number }[];
   attacks?: AttackReport[];
@@ -170,7 +170,7 @@ export function buildReport(
     ...(opts.includePrivate && opts.server ? { server: opts.server } : {}),
     outcome,
     steps,
-    ...(e ? { setup: { electionId: e.electionId, root: hexDigest(e.root), signatureBytes: e.rootSignature.length, setupMs: e.setupMs, leaves: Array.from({ length: e.voters }, (_, i) => hexDigest(e.leaves.slice(i * 8, i * 8 + 8))) } } : {}),
+    ...(e ? { setup: { electionId: e.electionId, root: hexDigest(e.root), signatureBytes: e.rootSignature.length, registrarFingerprint: e.fingerprint, setupMs: e.setupMs, leaves: Array.from({ length: e.voters }, (_, i) => hexDigest(e.leaves.slice(i * 8, i * 8 + 8))) } } : {}),
     phases,
     ...(bench.length ? { benchmark: bench } : {}),
     attacks,
@@ -358,6 +358,7 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
       ["Tree depth / voters", `${r.settings.depth} / ${r.settings.voters}`],
       ["Merkle root", r.setup.root],
       ["ML-DSA-65 signature", `${r.setup.signatureBytes} bytes`],
+      ["Registrar key fingerprint (SHA-256, published)", r.setup.registrarFingerprint ?? "–"],
       ["Setup time", fmtMs(r.setup.setupMs)],
     ])}<details><summary>Leaves H(secret)</summary>${table(["Voter", "Leaf"], r.setup.leaves.map((l, i) => [i, l]))}</details></section>`);
   }

@@ -23,8 +23,16 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 1. **Registrar.** Gives each of the `2^d` voters a secret and builds a Poseidon2 Merkle tree
    whose leaves are `H(secret)`; the depth `d` is 1–5, default 3. It signs
    `(election_id, depth, root)` with ML-DSA-65.
-2. **Voter (browser, wasm).** Proves in zero knowledge "my leaf is in the signed tree" and
-   publishes a nullifier `H(secret, election_id)` and a vote. The proof reveals nothing else.
+2. **Voter (browser, wasm).** First checks that the root really comes from the registrar.
+   - The registrar publishes its key fingerprint (SHA-256 of the ML-DSA-65 public key) and the
+     election id on a trusted channel.
+   - The voter's device receives an *election package* (root, signature, registrar key, own
+     secret and path) and checks four things: the key matches the fingerprint, the election id
+     matches, the signature covers `(election_id, depth, root)`, and its own leaf plus path give
+     that root.
+   - Otherwise it refuses to prove.
+   - Then it proves in zero knowledge "my leaf is in the signed tree" and publishes a nullifier
+     `H(secret, election_id)` and a vote. The proof reveals nothing else.
 3. **Ballot box (browser worker).** Verifies each ballot STARK against the signed root and
    depth, rejects a nullifier it has already seen, and tallies.
 4. **Aggregator (native server job).** Verifies all `2^d` ballot STARKs *inside* a recursive
@@ -52,8 +60,8 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 `web/` is a **test bench**, not a voting product. It has four sections:
 - **Run test:** walks through one election in 4 guided steps (setup → ballots → aggregate →
   receipts and verdict). Each step explains what happens and what it proves.
-- **Security tests:** a checklist suite of 29 attacks (34 checks with the circuit-only variants)
-  that try to sneak false data past the ballot box, the aggregator, the aggregate verifier and the
+- **Security tests:** a checklist suite of 39 attacks (44 checks with the circuit-only variants)
+  that try to sneak false data past the voter's own root check, the ballot box, the aggregator, the aggregate verifier and the
   receipt check. Each must be rejected.
 - **Benchmarks:** browser proving with 1 vs N workers, and a depth sweep of aggregation time and
   memory.
@@ -87,6 +95,12 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
     (`derive_for(depth)`; `derive()` is the default depth).
 - `src/receipts.rs`: receipt tree, `verify_receipt`, `encode_path`/`decode_path`
   (`path_u32s(depth) = 9·depth` u32s; the depth follows from the length).
+- `src/package.rs`: the voter-side election-package check.
+  - `check_election_package`: ML-DSA-65 signature, plus leaf + path → signed root.
+  - `prove_with_package`: refuses on any error, otherwise proves against the signed root.
+  - `encode_key`/`decode_key`: the 1952-byte registrar key.
+  - Comparing the published fingerprint and election id is the caller's job (`worker.js`).
+  - `Registrar::sign_root` (`registry.rs`) only stages rogue-registrar attacks.
 - `src/hash.rs`: native Poseidon2. Every hash is one width-16 permutation truncated to 8.
 - `src/bin/aggregator.rs`: JSON stdin→stdout service run by the web job queue
   (`web/app/api/aggregate/jobs.ts`). Prints `stage: …` progress lines on stderr. Optional request
@@ -94,12 +108,27 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   under `catch_unwind`, so the recursive circuit alone must reject a bad batch) and
   `aggregateAttacks` (after the honest verify, verify flipped-byte proofs and edited statements;
   the response gets `attacks[{ name, rejected, detail }]`).
+  - Optional `registrarKey`: verify the signed root before any proving (also with
+    `skipPrechecks`; the web app omits it only for "circuit alone" batch tests).
+  - **Parent watchdog** (Unix): exits within about 0.5 s when its parent (the Next server) dies,
+    even after `kill -9`. `AGGREGATOR_NO_PARENT_WATCH=1` disables it.
+  - Write to stderr after the parent is gone with `let _ = writeln!(…)`, never `eprintln!`:
+    stderr is then a broken pipe, and `eprintln!` would panic the watchdog thread instead of
+    exiting.
 - `wasm/src/lib.rs`: wasm-bindgen API (`Election::new(depth)`, `leaves()`, `submit`,
   `check_proof` (ballot-box checks minus the nullifier set, records nothing),
-  `prove_ballot(…, depth, …)`, `verify_receipt`, `min_depth`/`max_depth`/`default_depth`).
-- `web/public/worker.js`: worker commands `ping`, `setup`, `prove`, `submit`, `checkProof`, `tally`,
-  `checkReceipt` (replies `found`; never put a result in the reply's `ok` field, which is the
-  protocol status).
+  `registrar_key()`, `path(i)`, `check_election_package`, `prove_ballot_signed` (the voter
+  device; the web app always uses it), `prove_ballot` (unchecked, attack ballots only),
+  `rogue_package` (security tests: a voter list signed by a new rogue registrar), `verify_receipt`,
+  `min_depth`/`max_depth`/`default_depth`).
+- `web/public/worker.js`: worker commands.
+  - `ping`, `setup` (also returns `registrarKey`, `fingerprint`, `paths`).
+  - `prove { pkg, pinned: { fingerprint, electionId }, secret, path, vote }`: the voter device.
+    It replies `refused: "Err(…)"` instead of proving when the package does not check out.
+  - `checkPackage` (`result` with the pinned checks, `raw` without), `proveUnchecked` (attacker
+    software), `roguePackage`.
+  - `submit`, `checkProof`, `tally`, `checkReceipt`. `checkReceipt` replies `found`; never put a
+    result in the reply's `ok` field, which is the protocol status.
 - `web/app/page.tsx`: the header (sections **Run test · Security tests · Benchmarks · Reports**,
   glossary, Auto/Light/Dark theme), one collapsed console docked at the bottom, and three
   independent `Session`s:
@@ -131,11 +160,17 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   - `web/app/components/`:
     - `RunWizard` + `run/*Step.tsx`, `SecurityTests`, `Benchmarks`, `ReportsTab`, `HistoryCard`;
     - `VerdictCard`, `Explainer` (+ `Status`), `Term` + `GlossaryPanel`, `ThemeSwitch`;
-    - `ConsolePanel`, `ServerCard`, `ui.tsx`.
+    - `ConsolePanel`, `ServerCard`, `ui.tsx`;
+    - `ServerJobPanel`: shown under the header from every section while a server job runs.
+      It has the Stop (kill) button, copyable `kill <pid>` / `kill -9 <pid>` / `pgrep` / `pkill`
+      commands, the time limit with +10 min / No limit, and the "keep running if I close this
+      page" choice.
 
     Styling is in `app/globals.css`: high-contrast light and dark tokens (`data-theme` on
     `<html>`, applied before paint by `layout.tsx`). Status is always shown as a word plus an
     icon.
+- `tests/package.rs`: 2 voter-side election-package tests (honest proves; forged root, wrong
+  key, wrong path, swapped secret are refused).
 - `tests/negative.rs`: 15 ballot tests (default depth). `tests/depth.rs`: 5 runtime-depth tests.
   `tests/aggregation.rs`: 12 aggregation tests (they share one aggregate and serialize heavy
   work through a mutex), plus `--ignored` slow ones at depths 1 and 4.
@@ -145,6 +180,7 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 ```bash
 cargo test --release --test negative       # fast (~3 s)
 cargo test --release --test depth          # fast
+cargo test --release --test package        # fast (voter-side root check)
 cargo test --release --test aggregation    # slow (~3 min, ~2.3 GB RAM)
 cargo test --release --test aggregation -- --ignored --test-threads=1   # depths 1 and 4 (slower, more RAM)
 cargo test --release                       # everything
@@ -189,12 +225,26 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   `web/node_modules/next/dist/docs/` before using Next-specific APIs.
 - API contract (background job, never runs recursion in wasm):
   - `POST /api/aggregate` with
-    `{ root, rootSignature, electionId, depth, ballots: [{ nullifier, vote, proof }; 2^depth] }`
+    `{ root, rootSignature, registrarKey?, electionId, depth, ballots: [{ nullifier, vote, proof }; 2^depth], keepAlive? }`
     returns `202 { ok, jobId, status, stage }` immediately.
   - `GET /api/aggregate/<jobId>` returns
-    `{ ok, id, depth, ballots, status: queued|running|done|error, stage, stages[{name, at}], log[{at, line}],
-    elapsedMs, result?, error? }` (`log` = last 200 aggregator stderr lines).
-  - Optional POST fields `skipPrechecks` and `aggregateAttacks` are passed through to the aggregator.
+    `{ ok, id, depth, ballots, status: queued|running|done|error|cancelled, stage, stages[{name, at}], log[{at, line}],
+    pid?, limitMs, deadlineAt?, keepAlive, lastPolledAt, cancelReason?, elapsedMs, result?, error? }`
+    (`log` = last 200 aggregator stderr lines). Every GET counts as "a page is watching".
+  - `DELETE /api/aggregate/<jobId>` stops the job (SIGTERM, then SIGKILL after 5 s).
+  - `PATCH /api/aggregate/<jobId>` with `{ extendMinutes?: 1..120, noLimit?: true, keepAlive?: boolean }`.
+  - `POST /api/aggregate/<jobId>/stop` is the `sendBeacon` target on `pagehide`; it ignores
+    keep-alive jobs.
+  - Optional POST fields `skipPrechecks`, `aggregateAttacks` and `registrarKey` are passed through to
+    the aggregator.
+  - **No rogue aggregation:** `jobs.ts` kills a job in each of these cases:
+    - on DELETE, or on the page's beacon;
+    - after 60 s without a status poll (crashed browser, sleeping laptop), unless `keepAlive`;
+    - at its time limit: max(10 min, 4 × the expected time), or `AGGREGATOR_TIME_LIMIT_S`;
+    - on SIGINT/SIGTERM/SIGHUP/exit of the Node server.
+
+    A hard-killed server is covered by the aggregator's parent watchdog. Each of these paths
+    was verified by hand. The page's Cancel button also stops running server jobs.
   - `GET /api/info` returns the server's CPU model, cores, RAM, OS, Node, aggregator build time and git commit.
   - `result` is the aggregator's output: `{ ok, depth, aggregateMs, deriveMs, verifyMs, peakRssKb?, verify,
     proofBytes, proofFile, ballotDir, ballotFiles[n], statement[20], receipts[n][9·depth], attacks? }`

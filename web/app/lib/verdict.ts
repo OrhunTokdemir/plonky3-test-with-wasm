@@ -16,7 +16,13 @@ export function verdict(st: AppState, suite?: SuiteState): VerdictLine[] {
   const rc = st.receipts;
   const rcOk = rc ? rc.filter((x) => x.ok).length : 0;
   const s = suite && Object.keys(suite.results).length ? summarize(suite) : null;
+  const rootOk = rows.filter((x) => x.rootCheck === "Ok(())").length;
   return [
+    {
+      ok: e && rows.length ? rootOk === rows.length && rows.length === e.voters : null,
+      label: e && rows.length ? `${rootOk}/${e.voters} voters verified the registrar's signed root before voting` : "Registrar root check: not run",
+      meaning: "Before proving, each voter's device checked the registrar key against the published fingerprint, the ML-DSA-65 signature over (election id, depth, root), and that its own registration is in that signed list.",
+    },
     {
       ok: e ? accepted === e.voters : null,
       label: e ? `${accepted}/${e.voters} ballots accepted` : "Ballots: not run",
@@ -40,7 +46,7 @@ export function verdict(st: AppState, suite?: SuiteState): VerdictLine[] {
     {
       ok: s ? s.fail === 0 && s.error === 0 : null,
       label: s ? `Security tests: ${s.pass}/${s.total} attacks rejected${s.fail ? `, ${s.fail} ACCEPTED` : ""}${s.error ? `, ${s.error} could not run` : ""}` : "Security tests: not run",
-      meaning: "Manipulated ballots, batches, aggregate proofs and receipts were all refused.",
+      meaning: "Forged voter lists, manipulated ballots, batches, aggregate proofs and receipts were all refused.",
     },
   ];
 }

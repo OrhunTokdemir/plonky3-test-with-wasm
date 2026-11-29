@@ -79,6 +79,18 @@ impl Registrar {
         self.signing_key.verifying_key()
     }
 
+    /// Sign an arbitrary `(election_id, depth, root)`. Used to stage attacks (a rogue registrar
+    /// signing its own voter list); honest registration goes through `register_with_depth`.
+    pub fn sign_root(&self, election_id: u32, depth: usize, root: Digest) -> SignedRoot {
+        let depth = depth as u32;
+        SignedRoot {
+            election_id,
+            depth,
+            root,
+            signature: self.signing_key.sign(&root_message(election_id, depth, &root)),
+        }
+    }
+
     /// Register `2^DEFAULT_DEPTH` voters. See [`Registrar::register_with_depth`].
     pub fn register(&self, election_id: u32) -> (Vec<Voter>, MerkleTree, SignedRoot) {
         self.register_with_depth(election_id, DEFAULT_DEPTH)

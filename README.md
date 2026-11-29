@@ -129,6 +129,11 @@ explained on hover) and an Auto / Light / Dark theme switch.
   "Run all 4 steps automatically" does it in one go.
 - **Security tests** is a checklist of attacks that try to sneak something false past the system.
   Each one has "what we try", "why it matters" and the expected result. The groups:
+  - voter checks the registrar's root: before proving, the voter's device must refuse an
+    election package with an altered root, a fake registrar (its own key, even with the voter's
+    real leaf in its list), another registrar's signature, another election id or depth, a
+    modified or cut-off signature, a path from another list, or someone else's secret. The
+    server must also refuse a forged signature;
   - ballot box: tampered, cut-off or vote-changed proof, non-existent candidate, fake or
     out-of-range nullifier, voter not on the list, ballot from another election or tree size,
     replay, voting twice;
@@ -142,6 +147,18 @@ explained on hover) and an Auto / Light / Dark theme switch.
 - **Benchmarks:** browser proving on 1 vs N workers, and a depth sweep (aggregation time, proof
   size and server memory per depth, with charts).
 - **Reports:** downloads, run history and comparison.
+
+**Stopping server jobs.** While an aggregation runs, a panel under the header shows its process
+id, a **Stop aggregation (kill process)** button, and the exact `kill <pid>` / `kill -9 <pid>` /
+`pkill -f target/release/aggregator` commands to copy into a terminal. The server also stops a
+job by itself in these cases:
+- when the page is closed (unless "keep running" is ticked);
+- after 60 s without a status check;
+- at a time limit you can extend (+10 min) or remove; set `AGGREGATOR_TIME_LIMIT_S` to change
+  the default;
+- when the Next.js server stops.
+
+The aggregator itself exits if the server process dies.
 
 A collapsed technical console at the bottom logs everything, including the server aggregator's
 own output. It opens by itself on errors.
@@ -179,8 +196,10 @@ Measured on the development machine, single-threaded native unless noted:
 - **Aggregate proof is not hiding.** It only attests to values that are already public. An
   unsalted preprocessing commitment lets anyone rebuild the verifier key
   (`AggregateVerifier::derive`) instead of trusting the aggregator.
-- **The aggregator trusts the root it is given.** Auditors must compare
-  `statement.eligibility_root` with the registrar-signed root.
+- **Registrar signature checks are native, not in the STARK.** Voter devices check the signed
+  root against the published key fingerprint before proving, and the aggregator checks it when
+  given `registrarKey`. Auditors of an aggregate must still compare `statement.eligibility_root`
+  with the registrar-signed root. The fingerprint must reach voters on a channel they trust.
 - **Receipt privacy:** a receipt path reveals sibling hashes. With only 3 candidates a sibling
   leaf's vote can be brute-forced from a known nullifier. Nullifiers and votes are public per
   ballot anyway.
@@ -190,7 +209,7 @@ Measured on the development machine, single-threaded native unless noted:
 - **Batch size = voter count:** one aggregate covers all `2^depth` ballots, so aggregation
   memory caps the depth at 5 (32 ballots). Larger electorates would need 2→1 tree aggregation.
 - **Job state is in memory:** the job queue lives in the Next.js server process; finished
-  results persist in `proofs/jobs/`, but a job still running when the server stops is lost.
+  results persist in `proofs/jobs/`; a job still running when the server stops is killed, not resumed.
 - **Dev tooling:** tools that `LD_PRELOAD` a Node addon into `next dev`, such as the Console
   Ninja extension, would crash the native child process. The API route strips `LD_PRELOAD`.
 

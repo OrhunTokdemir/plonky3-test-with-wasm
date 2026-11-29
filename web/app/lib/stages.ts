@@ -4,19 +4,77 @@
 // plus the attacks of the security test suite (lib/tests.ts, run by lib/suite.ts) and the
 // benchmarks. Actions mutate `S.state` and call `S.notify()`.
 
-import { TESTS, type BallotAttack, type BatchAttack, type ReceiptAttack } from "./tests";
+import { TESTS, type BallotAttack, type BatchAttack, type PackageAttack, type ReceiptAttack } from "./tests";
 import { fmtMs } from "./format";
 import {
   AGG_PV, FIELD_P, NUM_CANDIDATES, emptyBallots, type AggResult, type AppState, type AttackRow, type AttackStage,
-  type BenchRow, type JobState, type LogLevel, type Stage, type SweepRow,
+  type BenchRow, type ElectionState, type JobState, type LogLevel, type Stage, type SweepRow,
 } from "./types";
 import { CancelledError, HttpError, call, errText, fetchJson, sleep, spawn, step, terminate } from "./workers";
 
 export const POLL_MS = 2000;
 export const MAX_POLL_RETRIES = 10;
 
+// ---------------------------------------------------------------------------------------------
+// Server jobs this page is watching, so they can be stopped (Stop button, Cancel, page close).
+
+/** "Keep running if I close this page": sent with every new job. */
+export const jobOptions = { keepAlive: false };
+const activeJobs = new Map<string, JobState>();
+const jobListeners = new Set<() => void>();
+const jobsChanged = () => jobListeners.forEach((f) => f());
+export function onJobsChanged(f: () => void) {
+  jobListeners.add(f);
+  return () => void jobListeners.delete(f);
+}
+/** Jobs that are queued or running right now. */
+export const runningJobs = () => [...activeJobs.values()].filter((j) => j.status === "queued" || j.status === "running");
+
+/** Stop a server job (DELETE); the server kills the aggregator process. */
+export async function stopJob(jobId: string): Promise<string> {
+  const { status, body } = await fetchJson(`/api/aggregate/${jobId}`, { method: "DELETE" });
+  return body.ok ? `stop requested (pid ${body.pid ?? "–"}, status ${body.status})` : `HTTP ${status}: ${body.error}`;
+}
+
+/** Extend or remove a job's time limit, or change keep-alive. */
+export async function updateServerJob(jobId: string, change: { extendMinutes?: number; noLimit?: boolean; keepAlive?: boolean }) {
+  const { status, body } = await fetchJson(`/api/aggregate/${jobId}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(change) });
+  if (!body.ok) throw new Error(`HTTP ${status}: ${body.error}`);
+  const job = activeJobs.get(jobId);
+  if (job) Object.assign(job, { limitMs: body.limitMs, deadlineAt: body.deadlineAt, keepAlive: body.keepAlive });
+  jobsChanged();
+}
+
+/** Page is closing: ask the server to stop every job that is not kept alive. */
+export function beaconStopJobs() {
+  for (const j of runningJobs()) if (!j.keepAlive) navigator.sendBeacon(`/api/aggregate/${j.jobId}/stop`);
+}
+
 type BallotData = { nullifier: Uint32Array | number[]; proof: Uint8Array; vote: number };
-type Foreign = { depth: number; electionId: number; root: number[]; rootSignature: number[]; ballot: BallotData };
+type Foreign = { depth: number; electionId: number; root: number[]; rootSignature: number[]; registrarKey: number[]; paths: number[][]; ballot: BallotData };
+
+/** What a voter device receives over a possibly hostile channel. */
+export type ElectionPackage = { electionId: number; depth: number; root: number[]; rootSignature: number[]; registrarKey: number[] };
+/** What the registrar publishes on a trusted channel (e.g. the official election website). */
+export type Pinned = { fingerprint: string; electionId: number };
+
+type SetupReply = { electionId: number; depth: number; root: number[]; rootSignature: number[]; registrarKey: number[]; fingerprint: string; paths: number[][]; secrets: Uint32Array };
+const pkgOf = (r: SetupReply | ElectionState): ElectionPackage => ({ electionId: r.electionId, depth: r.depth, root: r.root, rootSignature: r.rootSignature, registrarKey: r.registrarKey });
+const pinnedOf = (r: SetupReply | ElectionState): Pinned => ({ fingerprint: r.fingerprint, electionId: r.electionId });
+const secretOf = (secrets: ArrayLike<number>, voter: number) => Array.from(secrets).slice(voter * 8, voter * 8 + 8);
+
+/** Plain-language text for a voter device's refusal code. */
+export const REFUSAL: Record<string, string> = {
+  "Err(NotOfficialRegistrar)": "the key is not the registrar key that was published",
+  "Err(WrongElection)": "the package is for another election",
+  "Err(BadRootSignature)": "the registrar's signature does not match (election id, depth, root)",
+  "Err(MalformedSignature)": "the signature is not a valid ML-DSA-65 signature",
+  "Err(MalformedKey)": "the registrar key is not a valid ML-DSA-65 key",
+  "Err(UnsupportedDepth)": "unsupported tree depth",
+  "Err(NotInVoterList)": "the voter's own registration is not in the signed voter list",
+  "Err(NonCanonical)": "malformed numbers in the package",
+};
+export const refusalText = (code: string) => (REFUSAL[code] ? `${code}: ${REFUSAL[code]}` : code);
 
 export type Session = {
   state: AppState;
@@ -64,7 +122,9 @@ export async function action<T>(S: Session, label: string, stage: Stage, fn: () 
 export function cancel(S: Session) {
   S.cancelled = true;
   for (const w of [...S.workers]) if (w !== S.coord) terminate(w, "cancelled by user");
-  log(S, "setup", "cancel requested (browser workers stopped; a running server job keeps going)", "warn");
+  const jobs = runningJobs();
+  log(S, "setup", `cancel requested: browser workers stopped${jobs.length ? `; stopping ${jobs.length} server job(s)` : ""}`, "warn");
+  for (const j of jobs) stopJob(j.jobId).then((m) => log(S, "server", `job ${j.jobId.slice(0, 8)}: ${m}`, "warn")).catch((e) => log(S, "server", `could not stop job ${j.jobId}: ${errText(e)}`, "error"));
 }
 
 function checkCancel(S: Session) {
@@ -83,7 +143,7 @@ function release(S: Session, w: Worker) {
 }
 
 const ok = (result: string) => result === "Ok(())";
-function info(group: "ballot" | "batch" | "receipt", kind: string) {
+function info(group: "ballot" | "batch" | "receipt" | "package", kind: string) {
   const t = TESTS.find((x) => x.group === group && "kind" in x && x.kind === kind)!;
   return { label: t.title, expected: t.expected };
 }
@@ -120,9 +180,11 @@ export async function createElection(S: Session, depth: number) {
   const voters = 2 ** r.depth;
   st.election = {
     depth: r.depth, voters, electionId: r.electionId, root: r.root, rootSignature: r.rootSignature,
-    secrets: Array.from(r.secrets as Uint32Array), leaves: Array.from(r.leaves as Uint32Array), setupMs: r.ms, createdAt: Date.now(),
+    secrets: Array.from(r.secrets as Uint32Array), leaves: Array.from(r.leaves as Uint32Array),
+    registrarKey: r.registrarKey, fingerprint: r.fingerprint, paths: r.paths, setupMs: r.ms, createdAt: Date.now(),
   };
   log(S, "setup", `registered ${voters} voters in a depth-${r.depth} Poseidon2 Merkle tree; ML-DSA-65 signed (election ${r.electionId}, depth, root) in ${fmtMs(r.ms)}`);
+  log(S, "setup", `published registrar key fingerprint (SHA-256 of the ML-DSA-65 public key): ${r.fingerprint}`);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -156,14 +218,22 @@ export async function proveAll(S: Session, workers: number, pattern: string) {
         const vote = voteFor(pattern, voter);
         b.proving = [...b.proving, voter];
         S.notify();
-        const p = await step(`prove voter ${voter}`, () => call(w, { cmd: "prove", secrets: e.secrets, electionId: e.electionId, depth: e.depth, index: voter, vote }));
+        // Each voter device gets only the election package, the published fingerprint, and its own
+        // secret and path; it checks the package before proving.
+        const p = await step(`prove voter ${voter}`, () => call(w, { cmd: "prove", pkg: pkgOf(e), pinned: pinnedOf(e), secret: secretOf(e.secrets, voter), path: e.paths[voter], vote }));
+        if (p.refused) {
+          b.proving = b.proving.filter((x) => x !== voter);
+          b.rows[voter] = { voter, vote, worker: wi, proveMs: p.ms, verifyMs: 0, kib: 0, result: "not submitted", rootCheck: p.refused };
+          log(S, "ballots", `voter ${voter}: the voter device REFUSED to prove: ${refusalText(p.refused)}`, "error");
+          continue;
+        }
         const v = await step(`verify voter ${voter}`, () => call(coord, { cmd: "submit", nullifier: p.nullifier, vote, proof: p.proof }));
         b.proving = b.proving.filter((x) => x !== voter);
         const kib = p.proof.length / 1024;
-        b.rows[voter] = { voter, vote, worker: wi, proveMs: p.ms, verifyMs: v.ms, kib, result: v.result };
+        b.rows[voter] = { voter, vote, worker: wi, proveMs: p.ms, verifyMs: v.ms, kib, result: v.result, rootCheck: "Ok(())" };
         if (ok(v.result)) S.data[voter] = { nullifier: p.nullifier, proof: p.proof, vote };
         b.wallMs = performance.now() - t0;
-        log(S, "ballots", `voter ${voter}: vote ${vote}, proved in ${fmtMs(p.ms)} (worker ${wi}), ${kib.toFixed(1)} KiB, verified in ${fmtMs(v.ms)} → ${v.result}`, ok(v.result) ? "info" : "error");
+        log(S, "ballots", `voter ${voter}: registrar's signed root checked ✓, vote ${vote}, proved in ${fmtMs(p.ms)} (worker ${wi}), ${kib.toFixed(1)} KiB, verified in ${fmtMs(v.ms)} → ${v.result}`, ok(v.result) ? "info" : "error");
       }
     }),
   );
@@ -179,7 +249,7 @@ export async function benchmark(S: Session, workers: number, depth: number) {
     checkCancel(S);
     const coord = worker(S);
     await step("load wasm", () => call(coord, { cmd: "ping" }));
-    const r = await step("create throwaway election", () => call(coord, { cmd: "setup", depth }));
+    const r = (await step("create throwaway election", () => call(coord, { cmd: "setup", depth }))) as unknown as SetupReply & { ms: number };
     const voters = 2 ** r.depth;
     const pool = Array.from({ length: Math.min(n, voters) }, () => worker(S));
     await Promise.all(pool.map((w) => call(w, { cmd: "ping" })));
@@ -193,7 +263,8 @@ export async function benchmark(S: Session, workers: number, depth: number) {
         while (next < voters) {
           checkCancel(S);
           const voter = next++;
-          const p = await step(`benchmark prove voter ${voter}`, () => call(w, { cmd: "prove", secrets: r.secrets, electionId: r.electionId, depth: r.depth, index: voter, vote: voter % NUM_CANDIDATES }));
+          const p = await step(`benchmark prove voter ${voter}`, () => call(w, { cmd: "prove", pkg: pkgOf(r), pinned: pinnedOf(r), secret: secretOf(r.secrets, voter), path: r.paths[voter], vote: voter % NUM_CANDIDATES }));
+          if (p.refused) throw new Error(`voter device refused: ${refusalText(p.refused)}`);
           const v = await step(`benchmark verify voter ${voter}`, () => call(coord, { cmd: "submit", nullifier: p.nullifier, vote: voter % NUM_CANDIDATES, proof: p.proof }));
           prove.push(p.ms);
           verify.push(v.ms);
@@ -234,7 +305,13 @@ async function proveFresh(S: Session, voter: number, vote: number, secrets?: num
   const w = worker(S);
   try {
     await call(w, { cmd: "ping" });
-    const p = await step(`prove attack ballot for voter ${voter}`, () => call(w, { cmd: "prove", secrets: secrets ?? e.secrets, electionId: e.electionId, depth: e.depth, index: voter, vote }));
+    // With replaced secrets this models an outsider's modified software (no package checks).
+    const p = await step(`prove attack ballot for voter ${voter}`, () =>
+      secrets
+        ? call(w, { cmd: "proveUnchecked", secrets, electionId: e.electionId, depth: e.depth, index: voter, vote })
+        : call(w, { cmd: "prove", pkg: pkgOf(e), pinned: pinnedOf(e), secret: secretOf(e.secrets, voter), path: e.paths[voter], vote }),
+    );
+    if (p.refused) throw new Error(`voter device refused: ${refusalText(p.refused)}`);
     return { nullifier: p.nullifier, proof: p.proof, vote };
   } finally {
     release(S, w);
@@ -247,10 +324,14 @@ async function foreignElection(S: Session, depth: number): Promise<Foreign> {
   const w = worker(S);
   try {
     await call(w, { cmd: "ping" });
-    const r = await step(`create other depth-${depth} election`, () => call(w, { cmd: "setup", depth }));
-    const p = await step("prove ballot in other election", () => call(w, { cmd: "prove", secrets: r.secrets, electionId: r.electionId, depth: r.depth, index: 0, vote: 0 }));
+    const r = (await step(`create other depth-${depth} election`, () => call(w, { cmd: "setup", depth }))) as unknown as SetupReply;
+    const p = await step("prove ballot in other election", () => call(w, { cmd: "prove", pkg: pkgOf(r), pinned: pinnedOf(r), secret: secretOf(r.secrets, 0), path: r.paths[0], vote: 0 }));
+    if (p.refused) throw new Error(`voter device refused: ${refusalText(p.refused)}`);
     log(S, "attacks", `created a second, independent depth-${depth} election (other registrar key and root) and proved one ballot in it`);
-    return (S.foreign[depth] = { depth, electionId: r.electionId, root: r.root, rootSignature: r.rootSignature, ballot: { nullifier: p.nullifier, proof: p.proof, vote: 0 } });
+    return (S.foreign[depth] = {
+      depth, electionId: r.electionId, root: r.root, rootSignature: r.rootSignature, registrarKey: r.registrarKey, paths: r.paths,
+      ballot: { nullifier: p.nullifier, proof: p.proof, vote: 0 },
+    });
   } finally {
     release(S, w);
   }
@@ -365,6 +446,90 @@ export async function ballotAttack(S: Session, kind: BallotAttack, voter: number
 }
 
 // ---------------------------------------------------------------------------------------------
+// Election-package attacks: a voter device is handed a hostile package and must refuse to prove.
+
+export async function packageAttack(S: Session, kind: PackageAttack, voter: number): Promise<AttackRow> {
+  const e = S.state.election;
+  if (!e) throw new Error("create an election first");
+  const t = info("package", kind);
+  const row = startAttack(S, "package", `${t.label} (voter ${voter})`, t.expected);
+  const w = worker(S);
+  try {
+    await call(w, { cmd: "ping" });
+    if (kind === "serverSignature") {
+      const ballots = batchFromData(S);
+      const sig = e.rootSignature.slice();
+      sig[sig.length >> 1] ^= 1;
+      const started = await submitJob(S, "attacks", { root: e.root, rootSignature: sig, registrarKey: e.registrarKey, electionId: e.electionId, depth: e.depth, ballots });
+      if (!started.ok) finishAttack(S, row, true, `rejected by the API (HTTP ${started.status}): ${started.error}`);
+      else {
+        const job = newJob(started.jobId, "attack");
+        S.state.attackJob = job;
+        const body = await step(`poll attack job ${job.jobId}`, () => pollJob(S, job, "attacks"));
+        if (body.status === "error") finishAttack(S, row, true, `job failed: ${body.error}`);
+        else finishAttack(S, row, false, `job SUCCEEDED with a forged signature (${body.result?.verify})`);
+      }
+      return row;
+    }
+    let pkg: ElectionPackage = pkgOf(e);
+    let secret = secretOf(e.secrets, voter);
+    let path = e.paths[voter];
+    switch (kind) {
+      case "alteredRoot":
+        pkg = { ...pkg, root: pkg.root.map((x, i) => (i === 0 ? (x + 1) % FIELD_P : x)) };
+        break;
+      case "rogueRegistrar": {
+        // The attacker copies this voter's public leaf into their own voter list (all other
+        // entries are theirs), signs it with their own key and ships that key.
+        const leaves = e.leaves.slice();
+        for (let i = 0; i < e.voters; i++) if (i !== voter) randomDigest().forEach((x, j) => (leaves[i * 8 + j] = x));
+        const r = await step("build rogue registrar package", () => call(w, { cmd: "roguePackage", leaves, electionId: e.electionId, depth: e.depth }));
+        pkg = { ...pkg, root: r.root, rootSignature: r.rootSignature, registrarKey: r.registrarKey };
+        path = r.paths[voter];
+        break;
+      }
+      case "otherRegistrar": {
+        const f = await foreignElection(S, e.depth);
+        pkg = { ...pkg, root: f.root, rootSignature: f.rootSignature };
+        break;
+      }
+      case "otherElection":
+        pkg = { ...pkg, electionId: pkg.electionId + 1 };
+        break;
+      case "otherDepth":
+        pkg = { ...pkg, depth: e.depth < 5 ? e.depth + 1 : e.depth - 1 };
+        break;
+      case "flippedSignature": {
+        const sig = pkg.rootSignature.slice();
+        sig[sig.length >> 1] ^= 1;
+        pkg = { ...pkg, rootSignature: sig };
+        break;
+      }
+      case "truncatedSignature":
+        pkg = { ...pkg, rootSignature: pkg.rootSignature.slice(0, pkg.rootSignature.length >> 1) };
+        break;
+      case "wrongPath":
+        path = (await foreignElection(S, e.depth)).paths[voter];
+        break;
+      case "swappedSecret":
+        secret = secretOf(e.secrets, (voter + 1) % e.voters);
+        break;
+    }
+    const chk = await call(w, { cmd: "checkPackage", pkg, pinned: pinnedOf(e), secret, path });
+    const p = await step("voter device: prove with the hostile package", () => call(w, { cmd: "prove", pkg, pinned: pinnedOf(e), secret, path, vote: 0 }));
+    const raw = `signature and membership check alone: ${chk.raw}${chk.raw === "Ok(())" ? " (only the published fingerprint catches this one)" : ""}`;
+    if (p.refused) finishAttack(S, row, true, `voter device refused to prove: ${refusalText(p.refused)}; ${raw}`);
+    else finishAttack(S, row, false, `voter device PROVED a ballot with this package; ${raw}`);
+    return row;
+  } catch (err) {
+    row.result = `could not run: ${errText(err)}`;
+    throw err;
+  } finally {
+    release(S, w);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // 3. Aggregation (native, background server job)
 
 function batchFromData(S: Session) {
@@ -379,7 +544,7 @@ function batchFromData(S: Session) {
 type Batch = ReturnType<typeof batchFromData>;
 
 async function submitJob(S: Session, stage: Stage, body: Record<string, unknown>): Promise<{ ok: true; jobId: string } | { ok: false; status: number; error: string }> {
-  const text = JSON.stringify(body);
+  const text = JSON.stringify({ ...body, keepAlive: jobOptions.keepAlive });
   log(S, stage, `uploading ${(body.ballots as unknown[]).length} ballots (${(text.length / 1024 / 1024).toFixed(1)} MiB) to /api/aggregate`);
   const { status, body: out } = await step("start aggregation job", () => fetchJson("/api/aggregate", { method: "POST", headers: { "content-type": "application/json" }, body: text }));
   if (!out.ok) return { ok: false, status, error: out.error };
@@ -392,6 +557,17 @@ async function submitJob(S: Session, stage: Stage, body: Record<string, unknown>
  * row; a 404 is not (the job is gone). Returns the final job body (status done or error).
  */
 async function pollJob(S: Session, job: JobState, stage: Stage): Promise<any> {
+  activeJobs.set(job.jobId, job);
+  jobsChanged();
+  try {
+    return await pollLoop(S, job, stage);
+  } finally {
+    activeJobs.delete(job.jobId);
+    jobsChanged();
+  }
+}
+
+async function pollLoop(S: Session, job: JobState, stage: Stage): Promise<any> {
   let seen = 0;
   let lastAt = 0;
   for (;;) {
@@ -412,7 +588,11 @@ async function pollJob(S: Session, job: JobState, stage: Stage): Promise<any> {
     }
     if (job.retries) log(S, stage, "status check recovered");
     job.retries = 0;
-    Object.assign(job, { status: body.status, stage: body.stage, stages: body.stages ?? [], createdAt: body.createdAt, startedAt: body.startedAt, finishedAt: body.finishedAt, elapsedMs: body.elapsedMs, error: body.error });
+    Object.assign(job, {
+      status: body.status, stage: body.stage, stages: body.stages ?? [], createdAt: body.createdAt, startedAt: body.startedAt, finishedAt: body.finishedAt,
+      elapsedMs: body.elapsedMs, error: body.error, pid: body.pid, limitMs: body.limitMs, deadlineAt: body.deadlineAt, keepAlive: body.keepAlive,
+    });
+    jobsChanged();
     // Stream the aggregator's stderr lines into the console (entries are append-only, capped).
     const lines = (body.log ?? []) as { at: number; line: string }[];
     let skip = seen;
@@ -426,6 +606,14 @@ async function pollJob(S: Session, job: JobState, stage: Stage): Promise<any> {
       seen = lines.filter((l) => l.at === lastAt).length;
     }
     S.notify();
+    if (body.status === "cancelled") {
+      // Stopped on the user's request: a cancel, not a failure. Watchdog and time-limit stops are errors.
+      if (body.cancelReason === "stopped by the user") {
+        log(S, stage, `server job ${job.jobId.slice(0, 8)} stopped by you; the aggregator process (pid ${job.pid ?? "–"}) was killed`, "warn");
+        throw new CancelledError();
+      }
+      throw new Error(`server job ${job.jobId.slice(0, 8)} was stopped: ${body.cancelReason ?? body.error}`);
+    }
     if (body.status === "done" || body.status === "error") return body;
     await sleep(POLL_MS);
   }
@@ -440,7 +628,7 @@ export async function aggregate(S: Session, opts: { aggregateAttacks: boolean; r
   const e = S.state.election;
   if (!e) throw new Error("create an election first");
   const ballots = batchFromData(S);
-  const started = await submitJob(S, "aggregation", { root: e.root, rootSignature: e.rootSignature, electionId: e.electionId, depth: e.depth, ballots, aggregateAttacks: opts.aggregateAttacks });
+  const started = await submitJob(S, "aggregation", { root: e.root, rootSignature: e.rootSignature, registrarKey: e.registrarKey, electionId: e.electionId, depth: e.depth, ballots, aggregateAttacks: opts.aggregateAttacks });
   if (!started.ok) throw new Error(`start aggregation job: HTTP ${started.status}: ${started.error}`);
   S.state.agg = { ...newJob(started.jobId, "aggregate"), ballotBoxTally: S.state.ballots.tally };
   S.state.receipts = undefined;
@@ -533,7 +721,9 @@ export async function batchAttack(S: Session, kind: BatchAttack, k: number, skip
         ballots = ballots.filter((_, i) => i !== k);
         break;
     }
-    const started = await submitJob(S, "attacks", { root, rootSignature: e.rootSignature, electionId: e.electionId, depth: e.depth, ballots, skipPrechecks });
+    // "Circuit alone" skips every native check, the registrar signature check included, so the
+    // bad batch really reaches the recursive circuit.
+    const started = await submitJob(S, "attacks", { root, rootSignature: e.rootSignature, registrarKey: skipPrechecks ? undefined : e.registrarKey, electionId: e.electionId, depth: e.depth, ballots, skipPrechecks });
     if (!started.ok) {
       finishAttack(S, row, true, `rejected by the API (HTTP ${started.status}): ${started.error}`);
       return row;

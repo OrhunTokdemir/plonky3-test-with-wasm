@@ -7,8 +7,15 @@
 // Jobs run one at a time (each needs several GB of RAM). State lives in memory on `globalThis`
 // so it survives dev-server hot reloads; finished results are also written to
 // `proofs/jobs/<id>.json` so they can be fetched after a server restart.
+//
+// No heavy aggregation may outlive its purpose. A job is killed
+// - on request: `cancelJob` (DELETE /api/aggregate/<id>, or the page's beacon when it closes);
+// - when nobody watches it: no status poll for WATCH_TIMEOUT_MS, unless the job is `keepAlive`;
+// - at its deadline: max(10 min, 4 x the expected time for its depth), extendable or removable;
+// - when this server stops: SIGINT/SIGTERM/exit hooks below kill every child;
+// - when this server dies hard (kill -9, crash): the aggregator's own parent watchdog exits.
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -20,7 +27,18 @@ const JOB_DIR = path.join(REPO, "proofs", "jobs");
 const LOG_LINES = 200;
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export type JobStatus = "queued" | "running" | "done" | "error";
+export type JobStatus = "queued" | "running" | "done" | "error" | "cancelled";
+
+/** A job nobody has polled for this long is killed (unless `keepAlive`). */
+export const WATCH_TIMEOUT_MS = 60_000;
+/** Expected aggregation seconds per depth (mirrors web/app/lib/estimates.ts AGG_SECONDS). */
+const EXPECTED_S: Record<number, number> = { 1: 30, 2: 60, 3: 130, 4: 200, 5: 400 };
+/** Default time limit: max(10 min, 4 x expected), or `AGGREGATOR_TIME_LIMIT_S` seconds if set (e.g. on a slow machine). */
+export function defaultLimitMs(depth: number): number {
+  const env = Number(process.env.AGGREGATOR_TIME_LIMIT_S);
+  if (Number.isFinite(env) && env > 0) return env * 1000;
+  return Math.max(10 * 60_000, 4 * (EXPECTED_S[depth] ?? 400) * 1000);
+}
 export type Job = {
   id: string;
   depth: number;
@@ -37,16 +55,34 @@ export type Job = {
   finishedAt?: number;
   result?: unknown;
   error?: string;
+  /** OS process id of the running aggregator (for a manual `kill`). */
+  pid?: number;
+  /** Time limit in ms from the start of the run; null = no limit. */
+  limitMs: number | null;
+  /** Absolute deadline (ms since epoch) once running; null = no limit. */
+  deadlineAt?: number | null;
+  /** Keep running when no page watches it (detached). */
+  keepAlive: boolean;
+  lastPolledAt: number;
+  /** Why it was stopped, once cancelled. */
+  cancelReason?: string;
 };
 
-type Store = { jobs: Map<string, Job>; bodies: Map<string, string>; queue: string[]; running: boolean };
+type Store = {
+  jobs: Map<string, Job>; bodies: Map<string, string>; queue: string[]; running: boolean;
+  children: Map<string, ChildProcess>; watchdog?: ReturnType<typeof setInterval>; hooks?: boolean;
+};
 const g = globalThis as typeof globalThis & { __aggregateJobs?: Store };
-const store: Store = (g.__aggregateJobs ??= { jobs: new Map(), bodies: new Map(), queue: [], running: false });
+const store: Store = (g.__aggregateJobs ??= { jobs: new Map(), bodies: new Map(), queue: [], running: false, children: new Map() });
+store.children ??= new Map();
 
 /** Queue an aggregation request (already validated) and return its job. */
-export function startJob(body: string, depth: number, ballots: number): Job {
+export function startJob(body: string, depth: number, ballots: number, keepAlive = false): Job {
+  ensureSafety();
+  const now = Date.now();
   const job: Job = {
-    id: randomUUID(), depth, ballots, status: "queued", stage: "queued", stages: [], log: [], createdAt: Date.now(),
+    id: randomUUID(), depth, ballots, status: "queued", stage: "queued", stages: [], log: [], createdAt: now,
+    limitMs: defaultLimitMs(depth), keepAlive, lastPolledAt: now,
   };
   store.jobs.set(job.id, job);
   store.bodies.set(job.id, body);
@@ -54,6 +90,95 @@ export function startJob(body: string, depth: number, ballots: number): Job {
   updateQueuePositions();
   void pump();
   return job;
+}
+
+/** Record that a page is still watching the job (status poll). */
+export function touchJob(id: string) {
+  const job = store.jobs.get(id);
+  if (job) job.lastPolledAt = Date.now();
+}
+
+/**
+ * Stop a job: a queued one is dropped, a running one gets SIGTERM and, if it is still alive
+ * 5 s later, SIGKILL. Finished jobs are returned unchanged.
+ */
+export function cancelJob(id: string, reason: string): Job | null {
+  const job = store.jobs.get(id);
+  if (!job) return null;
+  if (job.status === "queued") {
+    store.queue = store.queue.filter((q) => q !== id);
+    store.bodies.delete(id);
+    job.status = "cancelled";
+    job.cancelReason = reason;
+    job.error = `stopped before it started: ${reason}`;
+    job.finishedAt = Date.now();
+    setStage(job, `cancelled: ${reason}`);
+    updateQueuePositions();
+    void persist(job);
+  } else if (job.status === "running") {
+    const child = store.children.get(id);
+    job.cancelReason ??= reason;
+    job.log.push({ at: Date.now(), line: `server: stopping the aggregator (pid ${job.pid}): ${reason}` });
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }, 5000).unref();
+    }
+  }
+  return job;
+}
+
+/** Change a job's time limit or detach flag. */
+export function updateJob(id: string, change: { extendMinutes?: number; noLimit?: boolean; keepAlive?: boolean }): Job | null {
+  const job = store.jobs.get(id);
+  if (!job) return null;
+  if (change.keepAlive !== undefined) job.keepAlive = change.keepAlive;
+  if (change.noLimit) {
+    job.limitMs = null;
+    job.deadlineAt = null;
+  } else if (change.extendMinutes) {
+    const add = change.extendMinutes * 60_000;
+    if (job.limitMs !== null) job.limitMs += add;
+    if (job.deadlineAt) job.deadlineAt = Math.max(job.deadlineAt, Date.now()) + add;
+  }
+  job.lastPolledAt = Date.now();
+  return job;
+}
+
+const fmtLimit = (ms: number) => (ms < 120_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`);
+
+/** Watchdog (time limits, unwatched jobs) and shutdown hooks, installed once per process. */
+function ensureSafety() {
+  if (!store.watchdog) {
+    store.watchdog = setInterval(() => {
+      const now = Date.now();
+      for (const job of store.jobs.values()) {
+        if (job.status !== "queued" && job.status !== "running") continue;
+        if (job.status === "running" && job.deadlineAt && now > job.deadlineAt) {
+          cancelJob(job.id, `time limit of ${fmtLimit(job.limitMs ?? 0)} reached (extend it next time, or choose No limit)`);
+        } else if (!job.keepAlive && now - job.lastPolledAt > WATCH_TIMEOUT_MS) {
+          cancelJob(job.id, `no page has watched this job for ${WATCH_TIMEOUT_MS / 1000} s (page closed?)`);
+        }
+      }
+    }, 5000);
+    store.watchdog.unref();
+  }
+  if (!store.hooks) {
+    store.hooks = true;
+    const killAll = () => {
+      for (const child of store.children.values()) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    };
+    // `exit` handlers must be synchronous; `kill` is.
+    process.on("exit", killAll);
+    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      process.on(sig, () => {
+        killAll();
+        // If nobody else (e.g. Next itself) handles the signal, keep its default meaning: exit.
+        if (process.listenerCount(sig) === 1) process.exit(128 + (sig === "SIGINT" ? 2 : sig === "SIGTERM" ? 15 : 1));
+      });
+    }
+  }
 }
 
 /** In-memory job, or a finished one from `proofs/jobs/`. */
@@ -106,12 +231,16 @@ function run(job: Job, body: string): Promise<void> {
   }
   job.status = "running";
   job.startedAt = Date.now();
+  job.deadlineAt = job.limitMs === null ? null : job.startedAt + job.limitMs;
   setStage(job, "starting aggregator");
   return new Promise((resolve, reject) => {
     // Dev tooling (e.g. editor extensions) can LD_PRELOAD Node addons into the dev server;
     // they must not leak into the native binary, which would fail to load them.
     const { LD_PRELOAD: _ld, DYLD_INSERT_LIBRARIES: _dyld, ...env } = process.env;
     const child = spawn(BIN, [], { cwd: REPO, env });
+    job.pid = child.pid;
+    store.children.set(job.id, child);
+    job.log.push({ at: Date.now(), line: `server: aggregator started as process ${child.pid}` });
     let stdout = "";
     let stderr = "";
     let partial = "";
@@ -130,8 +259,19 @@ function run(job: Job, body: string): Promise<void> {
         if (m) setStage(job, m[1]);
       }
     });
-    child.on("error", reject);
-    child.on("close", (code) => {
+    child.on("error", (e) => {
+      store.children.delete(job.id);
+      reject(e);
+    });
+    child.on("close", (code, signal) => {
+      store.children.delete(job.id);
+      if (job.cancelReason) {
+        job.status = "cancelled";
+        job.error = `stopped: ${job.cancelReason}`;
+        setStage(job, `cancelled (${signal ?? `exit ${code}`})`);
+        resolve();
+        return;
+      }
       try {
         const out = JSON.parse(stdout);
         if (out.ok) {
@@ -144,7 +284,7 @@ function run(job: Job, body: string): Promise<void> {
         }
       } catch {
         job.status = "error";
-        job.error = `aggregator exited with ${code}: ${stderr.slice(-2000)}`;
+        job.error = `aggregator exited with ${signal ?? code}: ${stderr.slice(-2000)}`;
       }
       resolve();
     });

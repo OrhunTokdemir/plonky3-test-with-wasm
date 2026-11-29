@@ -86,6 +86,21 @@ export function SetupStep({ st, depth, setDepth, range, workers, onCreate, onRun
               ["Signature", `ML-DSA-65 (post-quantum), ${e.rootSignature.length} bytes, over (election id, depth, root)`],
             ]}
           />
+          <div className="published">
+            <h4>Published by the registrar</h4>
+            <KV
+              rows={[
+                ["Registrar key fingerprint", <span key="f" className="mono wrap">{e.fingerprint.match(/.{1,4}/g)?.join(" ")} <CopyButton text={e.fingerprint} /></span>],
+                ["Election id", e.electionId],
+              ]}
+            />
+            <p className="muted small">
+              Voters compare these with the official ones (for example on the election website). Each voter&apos;s device receives an{" "}
+              <Term k="electionPackage">election package</Term> (root, signature, <Term k="registrarKey">registrar key</Term>, own path) and, before
+              proving, checks that the key matches this <Term k="fingerprint">fingerprint</Term>, the signature matches the root, and its own
+              registration is in that signed voter list. That is how a voter knows the root really comes from the registrar.
+            </p>
+          </div>
           <details className="advanced" open={e.voters <= 8}>
             <summary>Voter list ({e.voters} leaves)</summary>
             <div className="table-scroll">
