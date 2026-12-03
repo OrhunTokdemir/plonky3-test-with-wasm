@@ -134,7 +134,9 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 - `src/bin/aggregator.rs`: JSON stdin→stdout service run by the web job queue
   (`web/app/api/aggregate/jobs.ts`). Prints `stage: …` progress lines on stderr. Proofs come as
   byte arrays or base64. Options: `budgetGb`, `maxGroupDepth`, `parallel`, `merge`,
-  `checkpointDir` (relative, under `proofs/`; set by `jobs.ts`). Peak RAM is reset and read per
+  `checkpointDir` (relative, under `proofs/`; set by `jobs.ts`). The budget is lowered to
+  `MemAvailable` at job start (response: `budgetGb`, `budgetRequestedGb`, `freeMemGb`) unless
+  `AGGREGATOR_IGNORE_FREE_MEM=1`; the setup step warns when the server has less free. Peak RAM is reset and read per
   stage (`ram.{prove,merge,derive,verify,mergeVerify}Kb`). Saves `proofs/aggregate-<hex>/`
   (`election.json`, `group-<i>.*`, `merge-<level>-<i>.*`) and the final proof
   `proofs/aggregate-<hex>.bin`, `<hex>` = receipt commitment. Flags for the attack UI:
@@ -219,9 +221,10 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 - `tests/negative.rs`: 15 ballot tests (default depth). `tests/depth.rs`: 5 runtime-depth tests.
   `tests/aggregation.rs`: 12 aggregation tests (they share one aggregate and serialize heavy
   work through a mutex), plus `--ignored` slow ones at depths 1 and 4.
-  `tests/groups.rs`: 5 group tests (partly filled group, chain, double vote across a group
+  `tests/groups.rs`: 6 group tests (partly filled group, chain, double vote across a group
   border rejected by the circuit alone, odd turnout merged + `verify_tree` + receipts,
-  checkpoint resume).
+  checkpoint resume, and the `aggregator` binary's output checked by `verify-election`, which
+  must reject a copy with an edited statement).
 
 ## Commands
 
@@ -347,5 +350,6 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   up each group.
 - Two different voters with the same 62-bit nullifier key (about 2^-42 at 1,024 ballots) make
   the aggregation fail (`KeyCollision`); they never let a double vote through.
-- The time estimates for many groups are extrapolated from one 2-group run at depth 10; re-measure
+- The time estimates are measured up to 128 ballots (4 groups of 32, 2 at once, 16.2 GB peak,
+  stop and restart from checkpoints verified in the browser) and extrapolated beyond; re-measure
   a full 1,024-ballot run and update `lib/estimates.ts`.

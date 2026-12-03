@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { GROUP_RAM_GB, MAX_GROUP_DEPTH, aggPlan, fmtEstimate, proveSeconds } from "../lib/estimates";
-import { BENCH_BALLOTS } from "../lib/stages";
+import { BENCH_BALLOTS, DEPTH_COMPARE } from "../lib/stages";
 import { fmtBytes, fmtMs } from "../lib/format";
 import type { BenchRow, SweepRow } from "../lib/types";
 import { Explainer, Status } from "./Explainer";
@@ -43,13 +43,14 @@ function BarChart({ title, rows, unit, fmt }: { title: string; rows: { label: st
   );
 }
 
-export function Benchmarks({ bench, sweep, busy, cores, range, onWorkers, onSweep }: {
+export function Benchmarks({ bench, sweep, busy, cores, range, onWorkers, onDepths, onSweep }: {
   bench: BenchRow[];
   sweep: SweepRow[];
   busy: boolean;
   cores: number;
   range: { min: number; max: number; recommended: number };
   onWorkers: (workers: number, depth: number) => void;
+  onDepths: (workers: number, depths: number[]) => void;
   onSweep: (depths: number[], workers: number) => void;
 }) {
   const [bDepth, setBDepth] = useState(3);
@@ -67,6 +68,8 @@ export function Benchmarks({ bench, sweep, busy, cores, range, onWorkers, onSwee
       {d} ({(2 ** d).toLocaleString("en")} voters)
     </option>
   );
+  const compareDepths = DEPTH_COMPARE.filter((d) => d >= range.min && d <= range.max);
+  const compareSec = compareDepths.reduce((s, d) => s + proveSeconds(Math.min(2 ** d, BENCH_BALLOTS), 1) + proveSeconds(Math.min(2 ** d, BENCH_BALLOTS), bWorkers) + (d >= 14 ? 20 : 4), 0);
   const seq = (depth?: number) => bench.find((x) => x.depth === depth && x.label === "sequential");
 
   return (
@@ -94,6 +97,9 @@ export function Benchmarks({ bench, sweep, busy, cores, range, onWorkers, onSwee
           </label>
           <button className="btn primary" disabled={busy} onClick={() => onWorkers(bWorkers, bDepth)}>
             Run comparison
+          </button>
+          <button className="btn" disabled={busy} onClick={() => onDepths(bWorkers, compareDepths)} title="The same comparison at several tree depths, one after another">
+            Compare depths {compareDepths.join(", ")} ({fmtEstimate(compareSec)})
           </button>
         </div>
         {bench.length > 0 && (
@@ -174,6 +180,9 @@ export function Benchmarks({ bench, sweep, busy, cores, range, onWorkers, onSwee
                     <th className="num">whole job</th>
                     <th className="num">proof size</th>
                     <th className="num">peak RAM</th>
+                    <th className="num">RAM: prove</th>
+                    <th className="num">RAM: derive key</th>
+                    <th className="num">RAM: verify</th>
                     <th>verified</th>
                   </tr>
                 </thead>
@@ -188,6 +197,9 @@ export function Benchmarks({ bench, sweep, busy, cores, range, onWorkers, onSwee
                       <td className="num">{fmtMs(r.jobMs)}</td>
                       <td className="num">{fmtBytes(r.proofBytes)}</td>
                       <td className="num">{r.peakRssKb ? fmtBytes(r.peakRssKb * 1024) : "–"}</td>
+                      <td className="num">{kb(r.ram?.proveKb)}</td>
+                      <td className="num">{kb(r.ram?.deriveKb)}</td>
+                      <td className="num">{kb(r.ram?.verifyKb)}</td>
                       <td>{r.verify === "Ok(())" ? <Status kind="pass">yes ✓</Status> : <Status kind="fail">{r.verify}</Status>}</td>
                     </tr>
                   ))}
@@ -209,3 +221,5 @@ export function Benchmarks({ bench, sweep, busy, cores, range, onWorkers, onSwee
     </>
   );
 }
+
+const kb = (x?: number) => (x ? fmtBytes(x * 1024) : "–");

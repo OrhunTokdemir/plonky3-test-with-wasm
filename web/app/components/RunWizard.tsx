@@ -22,6 +22,7 @@ export type RunWizardProps = {
   agg: AggSettings;
   setAgg: (a: AggSettings) => void;
   cores: number;
+  serverFreeGb?: number;
   range: DepthRange;
   workers: number;
   setWorkers: (n: number) => void;
@@ -74,7 +75,7 @@ export function RunWizard(p: RunWizardProps) {
         {step === 0 && (
           <SetupStep
             st={st} depth={p.depth} setDepth={p.setDepth} turnout={p.turnout} setTurnout={p.setTurnout} agg={p.agg} setAgg={p.setAgg} range={p.range}
-            workers={p.workers} cores={p.cores} onCreate={p.onCreate} onRunAll={p.onRunAll} busy={busy}
+            workers={p.workers} cores={p.cores} serverFreeGb={p.serverFreeGb} onCreate={p.onCreate} onRunAll={p.onRunAll} busy={busy}
           />
         )}
         {step === 1 && e && (

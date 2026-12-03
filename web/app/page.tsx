@@ -17,7 +17,7 @@ import { DEFAULT_BUDGET_GB, MAX_TURNOUT, aggPlan, fmtEstimate, planText, runSeco
 import { buildReport, HISTORY_MAX, loadHistory, saveHistory, type Report } from "./lib/report";
 import {
   action, aggOptions, aggregate, beaconStopJobs, benchmark, cancel, checkReceipts, createElection, depthSweep, followAggregate, jobOptions, loadJob, log,
-  BENCH_BALLOTS, newSession, onJobsChanged, proveAll, runningJobs, stopJob, updateServerJob, type Session,
+  BENCH_BALLOTS, benchmarkDepths, newSession, onJobsChanged, proveAll, runningJobs, stopJob, updateServerJob, type Session,
 } from "./lib/stages";
 import { emptySuite, runSuite, type SuiteState } from "./lib/suite";
 import { emptyState, type ServerInfo, type Stage } from "./lib/types";
@@ -131,9 +131,11 @@ export default function Home() {
     }
   }, [prefsLoaded, depth, turnout, agg, workers, pattern, deviceNotes, includePrivate, mode, keepAlive]);
 
-  // Turnout never exceeds the registered voters (or the 1024-ballot aggregation limit).
+  // Turnout never exceeds the registered voters (or the 1024-ballot aggregation limit). Only the
+  // global cap applies here: a preset sets depth and turnout together, and the effect below then
+  // clamps to the new depth (clamping here would use the old depth's voter count).
   const maxTurnout = Math.min(2 ** depth, MAX_TURNOUT);
-  const setTurnout = (n: number) => setTurnoutRaw(Math.max(1, Math.min(n, maxTurnout)));
+  const setTurnout = (n: number) => setTurnoutRaw(Math.max(1, Math.min(n, MAX_TURNOUT)));
   useEffect(() => {
     if (turnout > maxTurnout) setTurnoutRaw(maxTurnout);
   }, [turnout, maxTurnout]);
@@ -363,6 +365,7 @@ export default function Home() {
             agg={agg}
             setAgg={setAgg}
             cores={cores}
+            serverFreeGb={server ? server.freeMemBytes / 1024 ** 3 : undefined}
             range={range}
             workers={nWorkers}
             setWorkers={setWorkers}
@@ -405,6 +408,11 @@ export default function Home() {
             onWorkers={async (w, d) => {
               if (busy || !(await confirmDepth(d, Math.min(2 ** d, BENCH_BALLOTS), "Proving benchmark (no aggregation)"))) return;
               act(B, "worker benchmark", "ballots", () => benchmark(B, w, d));
+            }}
+            onDepths={async (w, ds) => {
+              const top = Math.max(...ds);
+              if (busy || !(await confirmDepth(top, Math.min(2 ** top, BENCH_BALLOTS), "Proving benchmark at several depths (no aggregation)"))) return;
+              act(B, "depth comparison", "ballots", () => benchmarkDepths(B, w, ds));
             }}
             onSweep={(depths, w) =>
               act(B, "group-size sweep", "aggregation", async () => {

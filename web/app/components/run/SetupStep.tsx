@@ -13,7 +13,7 @@ export type AggSettings = { budgetGb: number; merge: boolean };
 /** Voter-list leaves shown in the table (a depth-16 list has 65 536). */
 const LEAVES_SHOWN = 64;
 
-export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAgg, range, workers, cores, onCreate, onRunAll, busy }: {
+export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAgg, range, workers, cores, serverFreeGb, onCreate, onRunAll, busy }: {
   st: AppState;
   depth: number;
   setDepth: (d: number) => void;
@@ -24,6 +24,8 @@ export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAg
   range: DepthRange;
   workers: number;
   cores: number;
+  /** Free memory on the server when the page loaded (GB), if known. */
+  serverFreeGb?: number;
   onCreate: () => void;
   onRunAll: () => void;
   busy: boolean;
@@ -104,6 +106,13 @@ export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAg
       <p className="summary-line">
         Plan: {turnout.toLocaleString("en")} ballots → {planText(plan)} · {fmtEstimate(total)} in total · peak ≈{plan.ramGb.toFixed(1)} GB server memory
       </p>
+      {serverFreeGb != null && serverFreeGb < plan.ramGb + 0.5 && (
+        <p className="warn-text">
+          ⚠ The server has only {serverFreeGb.toFixed(1)} GB of memory free right now (other programs use the rest). The aggregator lowers its
+          budget to what is free, so it proves fewer groups at once or uses smaller groups and takes longer. Close other programs for the full
+          plan.
+        </p>
+      )}
       {experimental && (
         <p className="warn-text">
           ⚠ Experimental depth {depth}: {(2 ** depth).toLocaleString("en")} registered voters. Needs high CPU power and a lot of memory; you will be asked to

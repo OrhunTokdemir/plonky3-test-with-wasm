@@ -14,14 +14,14 @@ export const DEFAULT_BUDGET_GB = 24;
 
 /** Peak RAM of proving one group, by group depth (GB). Mirrors `GROUP_RAM_GB` in src/election.rs. */
 export const GROUP_RAM_GB: Record<number, number> = { 1: 0.6, 2: 1.2, 3: 2.3, 4: 4.7, 5: 9.4 };
-/** Peak RAM of one 2→1 merge (GB; measured 1.66 for two 32-slot groups). Mirrors `MERGE_RAM_GB` in src/election.rs. */
-export const MERGE_RAM_GB = 1.7;
+/** Peak RAM of merging (GB; 1.66 measured for one 2→1 merge, 2.39 for a 4→2→1 tree). Mirrors `MERGE_RAM_GB` in src/election.rs. */
+export const MERGE_RAM_GB = 2.4;
 const RAM_HEADROOM_GB = 0.5;
 
 /** Building and committing the group circuit (also what an independent verifier pays to derive its key), s. Depth 5: 75 s measured. */
 export const GROUP_BUILD_SECONDS: Record<number, number> = { 1: 5, 2: 10, 3: 20, 4: 40, 5: 75 };
-/** Proving one group (single-threaded), s. Depth 1: 18 s, depth 5: 290–320 s measured. */
-export const GROUP_PROVE_SECONDS: Record<number, number> = { 1: 18, 2: 35, 3: 70, 4: 150, 5: 300 };
+/** Proving one group (single-threaded), s. Depth 1: 18 s; depth 5: 290–320 s alone, 335–343 s with two at once (measured; the slower figure is used). */
+export const GROUP_PROVE_SECONDS: Record<number, number> = { 1: 18, 2: 35, 3: 70, 4: 150, 5: 340 };
 /** One 2→1 merge (build on first use of a shape, prove, verify), s; 58–62 s measured. */
 export const MERGE_SECONDS = 62;
 /** Checking one merged proof in an independent verifier (key rebuilt per shape), s. */

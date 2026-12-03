@@ -38,9 +38,10 @@ const CANDIDATES: usize = NUM_CANDIDATES as usize;
 /// circuits or FRI parameters change; mirrored in `web/app/lib/estimates.ts`). Depth 5 measured
 /// at tree depth 10: 8.95 GB while proving, 2.2 GB of it the built circuit.
 pub const GROUP_RAM_GB: [f64; MAX_GROUP_DEPTH + 1] = [0.0, 0.6, 1.2, 2.3, 4.7, 9.4];
-/// Measured peak RAM (GB) of one 2→1 merge (build, prove and verify): 1.66 GB for two 32-slot
-/// groups. Independent verification of a merge tree peaked at 0.53 GB.
-pub const MERGE_RAM_GB: f64 = 1.7;
+/// Measured peak RAM (GB) of merging (build, prove and verify): 1.66 GB for one 2→1 merge of two
+/// 32-slot groups, 2.39 GB for a whole 4→2→1 tree (128 ballots, a second merge shape).
+/// Independent verification of a merge tree peaked at 0.53 GB.
+pub const MERGE_RAM_GB: f64 = 2.4;
 /// Headroom kept free under the budget for the OS and the rest of the process (GB).
 const RAM_HEADROOM_GB: f64 = 0.5;
 

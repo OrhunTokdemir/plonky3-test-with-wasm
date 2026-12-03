@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { clock, fmtMs } from "../lib/format";
 import type { JobState } from "../lib/types";
+import { useConfirm } from "./ConfirmDialog";
 import { CopyButton, Spinner, useTicker } from "./ui";
 
 const BIN_PATTERN = "target/release/aggregator";
@@ -26,6 +27,7 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
   useTicker(true, 1000);
   const [open, setOpen] = useState(false);
   const [stopping, setStopping] = useState<string | null>(null);
+  const [confirmEl, ask] = useConfirm();
   useEffect(() => {
     try {
       setOpen(localStorage.getItem(OPEN_KEY) === "1");
@@ -76,8 +78,16 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
           className="btn danger small"
           disabled={stopping !== null}
           title="Kill the aggregator process on the server"
-          onClick={() => {
-            if (!window.confirm(`Stop the server aggregation${pid ? ` (process ${pid})` : ""}? The work done so far is lost.`)) return;
+          onClick={async () => {
+            // Not window.confirm: it blocks the page, so the job's status polls stop and the
+            // server would kill the job after 60 s while the question is still open.
+            const ok = await ask({
+              title: "Stop the server aggregation?",
+              body: `This kills the aggregator${pid ? ` (process ${pid})` : ""}. Groups that are already proven are kept: "Restart, reusing finished groups" continues from them.`,
+              confirm: "Stop it",
+              cancel: "Keep running",
+            });
+            if (!ok) return;
             setStopping("stopping…");
             onStop().then(setStopping, (e) => setStopping(`could not stop: ${e}`));
           }}
@@ -121,6 +131,7 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
           </div>
         </div>
       )}
+      {confirmEl}
     </div>
   );
 }

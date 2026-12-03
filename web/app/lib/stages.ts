@@ -265,6 +265,18 @@ export async function proveAll(S: Session, workers: number, pattern: string) {
 /** Ballots proven per benchmark run (deep trees have far more voters than that). */
 export const BENCH_BALLOTS = 32;
 
+/** Tree depths compared by `benchmarkDepths`: proving should hardly depend on them. */
+export const DEPTH_COMPARE = [1, 5, 10, 16];
+
+/** The 1-vs-N benchmark at several tree depths, one after another (rows of every depth are kept). */
+export async function benchmarkDepths(S: Session, workers: number, depths: number[]) {
+  for (const d of depths) {
+    checkCancel(S);
+    log(S, "ballots", `depth comparison: tree depth ${d} (${(2 ** d).toLocaleString("en")} registered voters)`);
+    await benchmark(S, workers, d);
+  }
+}
+
 /** 1 worker vs N workers, each in a throwaway election of the given depth (at most BENCH_BALLOTS ballots). */
 export async function benchmark(S: Session, workers: number, depth: number) {
   const rows: BenchRow[] = [];

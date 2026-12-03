@@ -297,6 +297,9 @@ function run(job: Job, body: string): Promise<void> {
       }
       resolve();
     });
+    // If the aggregator exits before reading all of stdin (bad request, killed), the write fails
+    // with EPIPE; unhandled, that error event would crash this server. The close handler reports.
+    child.stdin.on("error", (e) => job.log.push({ at: Date.now(), line: `server: could not send the whole request to the aggregator: ${e.message}` }));
     child.stdin.end(body);
   });
 }

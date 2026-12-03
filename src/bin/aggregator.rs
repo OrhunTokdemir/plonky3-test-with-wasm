@@ -20,7 +20,8 @@
 //!
 //! Optional request fields:
 //! - `budgetGb` (default 24): memory budget; picks the group size, how many groups run at once
-//!   and whether merging fits (`election::options_for_budget`).
+//!   and whether merging fits (`election::options_for_budget`). Lowered to the memory that is
+//!   free when the job starts (`MemAvailable`), unless `AGGREGATOR_IGNORE_FREE_MEM=1`.
 //! - `maxGroupDepth`, `parallel`, `merge`: override those choices.
 //! - `checkpointDir`: directory (under `proofs/`) for per-group checkpoints. A rerun with the
 //!   same ballots reuses every group already proven there.
@@ -205,6 +206,10 @@ struct Response {
     parallel: usize,
     merge: bool,
     budget_gb: f64,
+    /// The budget the request asked for, and the free memory when the job started (Linux).
+    budget_requested_gb: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    free_mem_gb: Option<f64>,
     /// Wall time of building the group circuit and proving every group.
     aggregate_ms: f64,
     build_ms: f64,
@@ -313,7 +318,20 @@ fn run() -> Result<Response, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    let budget_gb = req.budget_gb.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(DEFAULT_BUDGET_GB);
+    // Never plan for more memory than is free right now (other programs may hold much of it);
+    // `AGGREGATOR_IGNORE_FREE_MEM=1` keeps the requested budget anyway.
+    let requested_gb = req.budget_gb.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(DEFAULT_BUDGET_GB);
+    let free_gb = mem_available_gb();
+    let budget_gb = match free_gb {
+        Some(free) if free < requested_gb && std::env::var_os("AGGREGATOR_IGNORE_FREE_MEM").is_none() => {
+            let b = (free * 10.0).floor() / 10.0;
+            stage(&format!(
+                "only {free:.1} GB of memory is free: budget lowered from {requested_gb} GB to {b} GB"
+            ));
+            b.max(1.0)
+        }
+        _ => requested_gb,
+    };
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let (auto_depth, auto_parallel, auto_merge) = options_for_budget(budget_gb, ballots.len(), cores);
     let checkpoint = req
@@ -463,6 +481,8 @@ fn run() -> Result<Response, String> {
         parallel: opts.parallel.min(agg.plan.groups),
         merge: agg.merged.is_some(),
         budget_gb,
+        budget_requested_gb: requested_gb,
+        free_mem_gb: free_gb,
         aggregate_ms,
         build_ms: agg.build_ms,
         derive_ms,
@@ -695,6 +715,14 @@ fn verdict(key: &AggregateVerifier, proof: &AggProof, st: &AggregateStatement) -
         Ok(()) => (false, "ACCEPTED by the verifier".into()),
         Err(e) => (true, format!("rejected: {:.200}", format!("{e:?}"))),
     }
+}
+
+/// `MemAvailable` from `/proc/meminfo`, GB (Linux only).
+fn mem_available_gb() -> Option<f64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024.0 / 1024.0)
 }
 
 /// Reset the peak-RSS counter (Linux; `/proc/self/clear_refs` value 5).

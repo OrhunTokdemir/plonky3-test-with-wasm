@@ -80,10 +80,17 @@ make the aggregation fail; they can never let a double vote through.
 |---|---|---|---|
 | 8 | 1 of 8 | ≈2.3 GB | ≈2.5 min |
 | 32 | 1 of 32 | ≈9 GB | ≈8 min |
-| 128 | 4 of 32, 2 at once, merged 4→2→1 | ≈19 GB | ≈20 min |
+| 128 | 4 of 32, 2 at once, merged 4→2→1 | 16.2 GB measured | ≈17 min |
 | 1,024 | 32 of 32, 2 at once, merged in 5 levels | ≈19 GB | ≈2 h |
 
+The planner counts ≈9.4 GB per 32-slot group; two groups proven at once peaked at 16.2 GB
+(measured, 128 ballots at depth 10), so the estimate errs on the safe side.
 Independent verification of a merged result rebuilds the keys and peaked at 0.53 GB.
+
+The budget is a ceiling, not a promise: when the job starts, the aggregator lowers it to the
+memory that is actually free (`MemAvailable`), so with browsers and an editor open on a 32 GB
+machine it often proves one 32-slot group at a time (≈9 GB) instead of two. Set
+`AGGREGATOR_IGNORE_FREE_MEM=1` to keep the requested budget anyway.
 
 | Path | What |
 |---|---|
@@ -103,7 +110,7 @@ Independent verification of a merged result rebuilds the keys and peaked at 0.53
 | `tests/depth.rs` | Runtime tree depth: every depth 1–16 proves/verifies, depth bound to the signature (5) |
 | `tests/package.rs` | Voter-side election-package check (2) |
 | `tests/aggregation.rs` | Aggregation and receipt tests (12, plus 2 slow `--ignored` ones at depths 1 and 4) |
-| `tests/groups.rs` | Groups: partly filled group, chaining, double vote across a group border (circuit alone), merge + independent `verify_tree`, checkpoint resume (5) |
+| `tests/groups.rs` | Groups: partly filled group, chaining, double vote across a group border (circuit alone), merge + independent `verify_tree`, checkpoint resume, `aggregator` → `verify-election` end to end (6) |
 | `wasm/` | wasm-bindgen wrapper (`Election`, `prove_ballot`, `verify_receipt`), built without `aggregation` |
 | `web/` | Next.js test bench: guided run, security test suite, benchmarks, reports; Web Workers (`public/worker.js`); background aggregation job API |
 | `chain/` | Stores aggregate proofs on Ethereum (SSTORE2 chunks + `ProofRegistry`), see `chain/README.md` |
@@ -236,12 +243,15 @@ Measured on the development machine, single-threaded native unless noted:
 | | |
 |---|---|
 | Ballot proof | about 117 KiB, prove 0.5–0.9 s, verify about 8 ms |
+| Ballot proof in the browser, tree depth 1 / 5 / 10 / 16 | 0.82 / 0.91 / 0.89 / 0.96 s per proof on one worker (2.8–2.9× faster on 8); setting up the depth-16 election (65,536 voters) takes 7.9 s |
 | Aggregate 8 → 1 | 106–150 s, about 2.3 GB peak RSS, about 330–340 KiB |
 | Aggregate 2 → 1 (depth 1) | about 21–26 s, about 290 KiB |
 | Aggregate 16 → 1 (depth 4) | about 197 s, about 4.7 GB peak RSS |
 | Group of 32 (tree depth 10) | build 75 s at 2.2 GB, prove 290–320 s at 8.95 GB peak, about 405 KiB |
-| Merge 2 → 1 | 58–62 s, 1.66 GB peak, about 343 KiB |
+| Two groups of 32 at once | 335–343 s each, 16.2 GB peak together |
+| Merge 2 → 1 | 58–62 s, 1.66 GB peak, about 343 KiB; a 4 → 2 → 1 tree: 180 s, 2.39 GB peak, 345 KiB |
 | Independent `verify_tree` of a 2-group merge | about 10 s, 0.53 GB peak |
+| `verify-election`, 128 ballots (4 groups, 2 merge levels) | 89 s in all (68 s of it deriving the group key), 2.19 GB peak |
 | Derive the aggregate verifier key from scratch | 22–30 s (8 slots), 75 s (32 slots) |
 | Verify the aggregate | about 20 ms |
 | wasm bundle | 819 KiB |

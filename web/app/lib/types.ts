@@ -75,6 +75,9 @@ export type AggResult = {
   parallel?: number;
   merge?: boolean;
   budgetGb?: number;
+  /** Budget the request asked for; `budgetGb` is lower when the server had less memory free. */
+  budgetRequestedGb?: number;
+  freeMemGb?: number;
   /** Building the group circuit and proving every group (wall time). */
   aggregateMs: number;
   buildMs?: number;
