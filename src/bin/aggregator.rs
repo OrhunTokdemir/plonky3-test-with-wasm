@@ -4,9 +4,10 @@
 //! (`web/app/api/aggregate/route.ts`) runs this binary as a background job. It sorts the
 //! browser's ballots by nullifier, splits them into groups that fit the memory budget, proves
 //! the groups (several at once if they fit), merges the group proofs into one proof if a merge
-//! fits, then verifies everything with independently derived keys. It saves the proofs under
-//! `proofs/` and each ballot as a portable file under `proofs/ballots/`, and returns the public
-//! statement plus every ballot's receipt. The browser then lets each voter check their own
+//! fits, then verifies everything with independently derived keys. It saves the result in one
+//! folder `proofs/results/<date>_<time>_e<election>_<n>-ballots_<commitment>/`: the final proof
+//! `final.bin`, `election.json`, `groups/`, `merges/` and every ballot in `ballots/` (layout in
+//! `voter_stark::publish`). It returns the public statement plus every ballot's receipt. The browser then lets each voter check their own
 //! receipt in wasm.
 //!
 //! Request:  `{ root: [u32; 8], rootSignature: [u8], electionId, depth,
@@ -23,8 +24,9 @@
 //!   and whether merging fits (`election::options_for_budget`). Lowered to the memory that is
 //!   free when the job starts (`MemAvailable`), unless `AGGREGATOR_IGNORE_FREE_MEM=1`.
 //! - `maxGroupDepth`, `parallel`, `merge`: override those choices.
-//! - `checkpointDir`: directory (under `proofs/`) for per-group checkpoints. A rerun with the
-//!   same ballots reuses every group already proven there.
+//! - `checkpointDir`: folder inside `proofs/work/checkpoints/` for per-group checkpoints. A rerun
+//!   with the same ballots reuses every group already proven there; the folder is deleted after
+//!   a successful run.
 //! - `skipPrechecks`: skip the native ballot checks, so a bad batch reaches the recursive
 //!   circuits, which must reject it on their own.
 //! - `aggregateAttacks`: after the honest verify, also try to verify forged aggregates (flipped
@@ -45,7 +47,6 @@
 //! app's job runner shows them in the GUI.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -59,13 +60,11 @@ use voter_stark::ballot::Ballot;
 use voter_stark::election::{self, ElectionAggregate, Event, Options, options_for_budget};
 use voter_stark::hash::{Digest, F};
 use voter_stark::merge;
-use voter_stark::proof_store;
+use voter_stark::{proof_store, publish};
 use voter_stark::receipts::encode_path;
 use voter_stark::registry::SignedRoot;
 use voter_stark::tree::{MAX_DEPTH, MAX_GROUP_DEPTH, MIN_DEPTH, depth_supported};
 
-const PROOF_DIR: &str = "proofs";
-const BALLOT_DIR: &str = "proofs/ballots";
 const DEFAULT_BUDGET_GB: f64 = 24.0;
 
 #[derive(Deserialize)]
@@ -226,9 +225,9 @@ struct Response {
     merged: Option<MergedOut>,
     /// Size of the final proof (the merged root, or the only group).
     proof_bytes: usize,
-    /// The final proof, `proofs/aggregate-<receipt commitment>.bin`; absent with several unmerged groups.
+    /// The final proof, `<proofDir>/final.bin`; empty with several unmerged groups.
     proof_file: String,
-    /// Every published file of this election: `election.json`, groups, merges.
+    /// The result folder `proofs/results/<…>` (see `voter_stark::publish`).
     proof_dir: String,
     ballot_dir: String,
     ballot_files: Vec<String>,
@@ -337,7 +336,7 @@ fn run() -> Result<Response, String> {
     let checkpoint = req
         .checkpoint_dir
         .as_deref()
-        .map(checkpoint_path)
+        .map(publish::checkpoint_dir)
         .transpose()?;
     let merge_wanted = req.merge.unwrap_or(true) && auto_merge;
     let opts = Options {
@@ -445,11 +444,14 @@ fn run() -> Result<Response, String> {
     };
 
     stage("saving proofs");
-    let saved = save_all(&agg, &signed, req.registrar_key.as_deref())?;
+    let dir = publish::result_dir(signed.election_id, ballots.len(), Some(&agg.statement.receipt_commitment()));
+    let saved = publish::save_result(&dir, &agg, &signed, req.registrar_key.as_deref())
+        .map_err(|e| format!("saving the result in {}: {e}", dir.display()))?;
+    let ballot_dir = publish::ballots_dir(&dir);
     let ballot_files = ballots
         .iter()
         .map(|b| {
-            proof_store::save(BALLOT_DIR, &signed, b)
+            proof_store::save(&ballot_dir, &signed, b)
                 .map(|p| p.display().to_string())
                 .map_err(|e| e.to_string())
         })
@@ -460,10 +462,21 @@ fn run() -> Result<Response, String> {
     };
     let _ = writeln!(
         std::io::stderr(),
-        "done: {overall}, saved {} and {} ballots in {BALLOT_DIR}/",
+        "done: {overall}, saved {} (final proof: {}) and {} ballots",
         saved.dir,
+        saved.final_file.as_deref().unwrap_or("none, groups unmerged"),
         ballot_files.len()
     );
+    // The groups are now in the result folder: the checkpoints of this run are no longer needed.
+    if overall == "Ok(())" {
+        if let Some(cp) = &checkpoint {
+            match std::fs::remove_dir_all(cp) {
+                Ok(()) => stage(&format!("removed the checkpoints in {}", cp.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => stage(&format!("could not remove the checkpoints in {}: {e}", cp.display())),
+            }
+        }
+    }
 
     let mut receipts = Vec::with_capacity(ballots.len());
     let mut receipt_groups = Vec::with_capacity(ballots.len());
@@ -507,15 +520,24 @@ fn run() -> Result<Response, String> {
             })
             .collect(),
         merged: merged.map(|(v, derive_verify_ms)| MergedOut {
-            levels: saved.merges,
+            levels: saved
+                .merges
+                .into_iter()
+                .map(|level| {
+                    level
+                        .into_iter()
+                        .map(|(proof_file, proof_bytes, statement)| MergeNodeOut { statement, proof_file, proof_bytes })
+                        .collect()
+                })
+                .collect(),
             merge_ms: agg.merge_ms,
             derive_verify_ms,
             verify: v,
         }),
         proof_bytes: saved.final_bytes,
-        proof_file: saved.final_file,
+        proof_file: saved.final_file.unwrap_or_default(),
         proof_dir: saved.dir,
-        ballot_dir: BALLOT_DIR.to_string(),
+        ballot_dir: ballot_dir.display().to_string(),
         ballot_files,
         statement: agg.statement.to_u32s(),
         receipts,
@@ -527,93 +549,6 @@ fn run() -> Result<Response, String> {
             .collect(),
         attacks,
     })
-}
-
-struct Saved {
-    dir: String,
-    groups: Vec<(String, usize)>,
-    merges: Vec<Vec<MergeNodeOut>>,
-    final_file: String,
-    final_bytes: usize,
-}
-
-/// Publish everything under `proofs/aggregate-<commitment>/` (plus the final proof as
-/// `proofs/aggregate-<commitment>.bin`): `election.json` (the signed election and the chained
-/// statement), `group-<i>.bin|json`, `merge-<level>-<i>.bin|json`. `verify-election` reads it.
-fn save_all(agg: &ElectionAggregate, signed: &SignedRoot, registrar_key: Option<&[u8]>) -> Result<Saved, String> {
-    let hex: String = agg
-        .statement
-        .receipt_commitment()
-        .iter()
-        .map(|x| format!("{:08x}", x.as_canonical_u32()))
-        .collect();
-    let dir = format!("{PROOF_DIR}/aggregate-{hex}");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let write = |name: &str, proof: &AggProof, st: &AggregateStatement| -> Result<(String, usize), String> {
-        let bytes = serialize_agg(proof);
-        let file = format!("{dir}/{name}.bin");
-        std::fs::write(&file, &bytes).map_err(|e| e.to_string())?;
-        std::fs::write(format!("{dir}/{name}.json"), serde_json::to_vec(&st.to_u32s()).unwrap())
-            .map_err(|e| e.to_string())?;
-        Ok((file, bytes.len()))
-    };
-    let groups = agg
-        .groups
-        .iter()
-        .enumerate()
-        .map(|(i, g)| write(&format!("group-{i}"), &g.proof, &g.statement))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut merges = Vec::new();
-    if let Some(tree) = &agg.merged {
-        for (lvl, level) in tree.levels.iter().enumerate().skip(1) {
-            let mut out = Vec::new();
-            for (i, n) in level.iter().enumerate() {
-                let (file, bytes) = write(&format!("merge-{lvl}-{i}"), &n.proof, &n.statement)?;
-                out.push(MergeNodeOut { statement: n.statement.to_u32s(), proof_file: file, proof_bytes: bytes });
-            }
-            merges.push(out);
-        }
-    }
-    let final_proof: Option<&AggProof> = match &agg.merged {
-        Some(tree) => Some(&tree.root().proof),
-        None if agg.groups.len() == 1 => Some(&agg.groups[0].proof),
-        None => None,
-    };
-    let (final_file, final_bytes) = match final_proof {
-        Some(p) => {
-            let bytes = serialize_agg(p);
-            let file = format!("{PROOF_DIR}/aggregate-{hex}.bin");
-            std::fs::write(&file, &bytes).map_err(|e| e.to_string())?;
-            (file, bytes.len())
-        }
-        None => (String::new(), groups.iter().map(|(_, b)| b).sum()),
-    };
-    let election = serde_json::json!({
-        "format": "voter-stark-election/v1",
-        "electionId": signed.election_id,
-        "depth": signed.depth,
-        "root": signed.root.map(|x| x.as_canonical_u32()),
-        "rootSignature": signed.signature.encode().to_vec(),
-        "registrarKey": registrar_key,
-        "turnout": agg.plan.turnout,
-        "groupDepth": agg.plan.group_depth,
-        "groups": agg.plan.groups,
-        "merged": agg.merged.as_ref().map(|t| t.levels.len() - 1),
-        "statement": agg.statement.to_u32s(),
-        "groupRoots": agg.group_roots().iter().map(|r| r.map(|x| x.as_canonical_u32())).collect::<Vec<_>>(),
-    });
-    std::fs::write(format!("{dir}/election.json"), serde_json::to_vec_pretty(&election).unwrap())
-        .map_err(|e| e.to_string())?;
-    Ok(Saved { dir, groups, merges, final_file, final_bytes })
-}
-
-/// A checkpoint directory must stay inside `proofs/`.
-fn checkpoint_path(p: &str) -> Result<PathBuf, String> {
-    let path = Path::new(p);
-    if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) || !path.starts_with(PROOF_DIR) {
-        return Err(format!("checkpointDir must be a relative path under {PROOF_DIR}/"));
-    }
-    Ok(path.to_path_buf())
 }
 
 fn copy_proof(p: &AggProof) -> AggProof {

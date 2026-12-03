@@ -2,13 +2,11 @@ use std::time::Instant;
 
 use voter_stark::air::{NUM_CANDIDATES, TRACE_ROWS, num_cols};
 use voter_stark::ballot::{BallotBox, cast_ballot};
-use voter_stark::proof_store;
+use voter_stark::{proof_store, publish};
 use voter_stark::registry::{Registrar, digest_hex};
 use voter_stark::tree::{DEFAULT_DEPTH, MAX_DEPTH, MAX_TURNOUT_DEPTH, MIN_DEPTH, depth_supported};
 
 const ELECTION_ID: u32 = 2026;
-const PROOF_DIR: &str = "proofs";
-const BALLOT_DIR: &str = "proofs/ballots";
 
 /// Usage: `cargo run --release [-- <tree depth> [<turnout>]]` (default depth 3, i.e. 8 voters;
 /// default turnout: every voter, at most `2^MAX_TURNOUT_DEPTH`).
@@ -53,6 +51,10 @@ fn main() {
     let step = registered / num_voters;
     let voters: Vec<_> = voters.into_iter().step_by(step).take(num_voters).collect();
     println!("\n== Voting ({num_voters} of {registered} voters, trace {TRACE_ROWS}x{num_cols}) ==");
+    // Everything of this run goes to one folder `proofs/results/<…>` (see `voter_stark::publish`).
+    let result_dir = publish::result_dir(ELECTION_ID, num_voters, None);
+    let ballot_dir = publish::ballots_dir(&result_dir);
+    publish::write_readme();
     let mut ballots = Vec::new();
     let mut saved = Vec::new();
     for v in &voters {
@@ -75,7 +77,7 @@ fn main() {
             result
         );
         assert!(result.is_ok());
-        let path = proof_store::save(BALLOT_DIR, &signed, &ballot).expect("saving proof");
+        let path = proof_store::save(&ballot_dir, &signed, &ballot).expect("saving proof");
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         println!("    saved {} ({} KiB on disk)", path.display(), size / 1024);
         ballots.push(ballot);
@@ -101,7 +103,7 @@ fn main() {
     );
 
     #[cfg(feature = "aggregation")]
-    aggregate_demo(&ballot_box, &signed, &voters);
+    aggregate_demo(&ballot_box, &signed, &voters, &result_dir, &voter_stark::package::encode_key(&registrar.verifying_key()));
 
     println!("\n== Tally ==");
     for (c, n) in ballot_box.tally.iter().enumerate() {
@@ -116,6 +118,8 @@ fn aggregate_demo(
     ballot_box: &voter_stark::ballot::BallotBox,
     signed: &voter_stark::registry::SignedRoot,
     voters: &[voter_stark::registry::Voter],
+    result_dir: &std::path::Path,
+    registrar_key: &[u8],
 ) {
     use voter_stark::aggregate::{AggregateVerifier, serialize_agg};
     use voter_stark::election::{self, Options, options_for_budget};
@@ -148,15 +152,13 @@ fn aggregate_demo(
         None => serialize_agg(&agg.groups[0].proof),
     };
     println!("  done in {} ms; final proof {} KiB", t.elapsed().as_millis(), final_proof.len() / 1024);
-    let hex: String = st
-        .receipt_commitment()
-        .iter()
-        .map(|x| format!("{:08x}", p3_field::PrimeField32::as_canonical_u32(x)))
-        .collect();
-    let path = format!("{PROOF_DIR}/aggregate-{hex}.bin");
-    std::fs::create_dir_all(PROOF_DIR).expect("creating proof dir");
-    std::fs::write(&path, &final_proof).expect("saving aggregate proof");
-    println!("  saved {path}");
+    let saved = publish::save_result(result_dir, &agg, signed, Some(registrar_key)).expect("saving the result");
+    println!(
+        "  saved {} (final proof: {}; check it with `cargo run --release --bin verify-election -- {}`)",
+        saved.dir,
+        saved.final_file.as_deref().unwrap_or("none, groups unmerged"),
+        saved.dir
+    );
     println!("  receipt commitment = {} | tally {:?}", digest_hex(&st.receipt_commitment()), st.tally());
     let t = Instant::now();
     let key = AggregateVerifier::derive_group(depth, agg.plan.group_depth).expect("verifier key");

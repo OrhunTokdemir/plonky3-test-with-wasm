@@ -1,12 +1,12 @@
 //! voter-chain: store a recursive aggregate voting proof on Ethereum with SSTORE2.
 //!
-//! The proof (`proofs/aggregate-<receipt_root>.bin`, ~340 KB) is split into code-only data
+//! The proof (`proofs/results/<folder>/final.bin`, ~340 KB) is split into code-only data
 //! contracts of ≤ 24,575 bytes each, then indexed by `ProofRegistry` under its receipt root.
 //! The registry reassembles the chunks on-chain and checks size + keccak256 at registration.
 //!
 //! ```text
 //! voter-chain deploy-registry
-//! voter-chain upload  --registry <addr> --proof ../proofs/aggregate-<hex>.bin [--statement s.json]
+//! voter-chain upload  --registry <addr> --proof ../proofs/results/<folder>/final.bin [--statement s.json]
 //! voter-chain fetch   --registry <addr> --root <hex> --out proof.bin
 //! voter-chain info    --registry <addr> --root <hex>
 //! ```
@@ -67,10 +67,12 @@ enum Cmd {
     Upload {
         #[arg(long)]
         registry: Address,
-        /// Aggregate proof file, e.g. ../proofs/aggregate-<receipt_root>.bin
+        /// Aggregate proof file: ../proofs/results/<folder>/final.bin (or an older
+        /// ../proofs/aggregate-<receipt_root>.bin)
         #[arg(long)]
         proof: PathBuf,
-        /// Receipt root (64 hex chars). Defaults to the hex in the proof file name.
+        /// Receipt root (64 hex chars). Defaults to the statement next to the proof
+        /// (`final.json` beside `final.bin`), else the hex in an `aggregate-<root>.bin` name.
         #[arg(long)]
         root: Option<String>,
         /// JSON with the 45-u32 statement: either a bare array or the aggregator response
@@ -183,11 +185,7 @@ async fn upload(
         .with_context(|| format!("reading {}", proof_path.display()))?;
     ensure!(!data.is_empty(), "proof file is empty");
     let size = u32::try_from(data.len()).context("proof larger than 4 GiB")?;
-    let root = match root_arg {
-        Some(r) => parse_root(r)?,
-        None => root_from_filename(proof_path)?,
-    };
-    let statement = statement_path.map(load_statement).transpose()?;
+    let (root, statement) = root_and_statement(proof_path, root_arg, statement_path)?;
     if let Some(s) = &statement {
         ensure!(statement_root(s) == root, "statement receipt root does not match {root}");
     }
@@ -351,11 +349,29 @@ fn parse_root(s: &str) -> Result<B256> {
     Ok(root)
 }
 
+/// The receipt root and statement for a proof file: `--root`, else the statement (given, or
+/// `final.json` beside `final.bin`), else the hex in an `aggregate-<root>.bin` file name.
+fn root_and_statement(
+    proof_path: &Path,
+    root_arg: Option<&str>,
+    statement_path: Option<&Path>,
+) -> Result<(B256, Option<[u32; STATEMENT_LEN]>)> {
+    let beside = proof_path.with_extension("json");
+    let statement_path = statement_path.map(Path::to_path_buf).or_else(|| beside.exists().then_some(beside));
+    let statement = statement_path.as_deref().map(load_statement).transpose()?;
+    let root = match (root_arg, &statement) {
+        (Some(r), _) => parse_root(r)?,
+        (None, Some(s)) => statement_root(s),
+        (None, None) => root_from_filename(proof_path)?,
+    };
+    Ok((root, statement))
+}
+
 fn root_from_filename(path: &Path) -> Result<B256> {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
     let hex = name
         .strip_prefix("aggregate-")
-        .ok_or_else(|| anyhow!("file name is not aggregate-<root>.bin; pass --root"))?;
+        .ok_or_else(|| anyhow!("no statement next to the proof (final.json) and the file name is not aggregate-<root>.bin; pass --root"))?;
     parse_root(hex)
 }
 
@@ -408,6 +424,25 @@ mod tests {
         let p = PathBuf::from(format!("../proofs/aggregate-{HEX}.bin"));
         assert_eq!(root_from_filename(&p).unwrap(), parse_root(HEX).unwrap());
         assert!(root_from_filename(Path::new("proof.bin")).is_err());
+    }
+
+    #[test]
+    fn root_from_final_json_beside_final_bin() {
+        let dir = std::env::temp_dir().join(format!("voter-chain-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = [0u32; STATEMENT_LEN];
+        for (i, x) in st.iter_mut().enumerate() {
+            *x = i as u32 + 1;
+        }
+        std::fs::write(dir.join("final.bin"), b"proof").unwrap();
+        std::fs::write(dir.join("final.json"), serde_json::to_vec(&st.to_vec()).unwrap()).unwrap();
+        let (root, statement) = root_and_statement(&dir.join("final.bin"), None, None).unwrap();
+        assert_eq!(root, statement_root(&st));
+        assert_eq!(statement, Some(st));
+        // Without final.json and without an aggregate-<root> name there is no root.
+        std::fs::remove_file(dir.join("final.json")).unwrap();
+        assert!(root_and_statement(&dir.join("final.bin"), None, None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

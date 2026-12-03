@@ -1,6 +1,6 @@
 # chain: aggregate proofs on Ethereum (SSTORE2)
 
-Stores a recursive aggregate proof (`../proofs/aggregate-<receipt_root>.bin`, ~340 KB) on Ethereum
+Stores a recursive aggregate proof (`../proofs/results/<folder>/final.bin`, ~340 KB) on Ethereum
 permanently and contract-readable.
 
 ## How it works
@@ -35,9 +35,9 @@ cargo build --release       # -> target/release/voter-chain
 anvil                                            # terminal 1
 B=target/release/voter-chain
 REG=$($B deploy-registry)
-$B upload --registry $REG --proof ../proofs/aggregate-<hex>.bin [--statement resp.json]
+$B upload --registry $REG --proof ../proofs/results/<folder>/final.bin   # root and statement from final.json beside it
 $B info   --registry $REG --root <hex>
-$B fetch  --registry $REG --root <hex> --out proof.bin && cmp proof.bin ../proofs/aggregate-<hex>.bin
+$B fetch  --registry $REG --root <hex> --out proof.bin && cmp proof.bin ../proofs/results/<folder>/final.bin
 ```
 
 `--statement` takes a bare 45-number array or the aggregator's whole JSON response (it reads
@@ -50,8 +50,8 @@ export RPC_URL=https://<your-sepolia-rpc>
 export PRIVATE_KEY=0x...                         # funded Sepolia account; never commit it
 B=target/release/voter-chain
 REG=$($B deploy-registry)
-$B upload --registry $REG --proof ../proofs/aggregate-<hex>.bin --dry-run   # gas/cost estimate
-$B upload --registry $REG --proof ../proofs/aggregate-<hex>.bin
+$B upload --registry $REG --proof ../proofs/results/<folder>/final.bin --dry-run   # gas/cost estimate
+$B upload --registry $REG --proof ../proofs/results/<folder>/final.bin
 ```
 
 Uploads are resumable. Deployed chunk addresses are saved in `deployments/<chainId>-<root>.json`.

@@ -5,8 +5,11 @@
 // `aggregator` binary (src/bin/aggregator.rs) runs in the background. The page polls `getJob`.
 //
 // Jobs run one at a time (each needs several GB of RAM). State lives in memory on `globalThis`
-// so it survives dev-server hot reloads; finished results are also written to
-// `proofs/jobs/<id>.json` so they can be fetched after a server restart.
+// so it survives dev-server hot reloads; finished jobs are also written to
+// `proofs/work/jobs/<id>.json` (the newest KEEP_JOBS are kept) so they can be fetched after a
+// server restart, and a successful one is copied into its result folder as `job.json`.
+// Finished groups of a running job are checkpointed in `proofs/work/checkpoints/<id>/`; the
+// aggregator deletes that folder after a successful run. Layout: `src/publish.rs`.
 //
 // No heavy aggregation may outlive its purpose. A job is killed
 // - on request: `cancelJob` (DELETE /api/aggregate/<id>, or the page's beacon when it closes);
@@ -18,13 +21,17 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { aggSeconds } from "../../lib/estimates";
 
 export const REPO = path.resolve(process.cwd(), "..");
 export const BIN = path.join(REPO, "target", "release", process.platform === "win32" ? "aggregator.exe" : "aggregator");
-const JOB_DIR = path.join(REPO, "proofs", "jobs");
+const JOB_DIR = path.join(REPO, "proofs", "work", "jobs");
+const CHECKPOINT_DIR = path.join(REPO, "proofs", "work", "checkpoints");
+/** Where job records were written before `proofs/work/` (still read, never written). */
+const LEGACY_JOB_DIR = path.join(REPO, "proofs", "jobs");
+const KEEP_JOBS = 50;
 const LOG_LINES = 200;
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -79,7 +86,7 @@ store.children ??= new Map();
 
 /**
  * Queue an aggregation request (already validated, without `checkpointDir`) and return its job.
- * Finished group proofs are saved under `proofs/jobs/<id>/groups/`; with `resumeOf` the folder of
+ * Finished group proofs are saved under `proofs/work/checkpoints/<id>/`; with `resumeOf` the folder of
  * that earlier job is used, so its finished groups are reused (the aggregator re-verifies them
  * and ignores any that do not match these ballots).
  */
@@ -92,7 +99,7 @@ export function startJob(body: string, depth: number, ballots: number, keepAlive
     id, depth, ballots, status: "queued", stage: "queued", stages: [], log: [], createdAt: now,
     limitMs: defaultLimitMs(ballots, budgetGb), keepAlive, lastPolledAt: now, checkpointOf,
   };
-  const withCheckpoint = body.replace(/\}\s*$/, `,"checkpointDir":${JSON.stringify(`proofs/jobs/${checkpointOf}/groups`)}}`);
+  const withCheckpoint = body.replace(/\}\s*$/, `,"checkpointDir":${JSON.stringify(`proofs/work/checkpoints/${checkpointOf}`)}}`);
   store.jobs.set(job.id, job);
   store.bodies.set(job.id, withCheckpoint);
   store.queue.push(job.id);
@@ -190,7 +197,7 @@ function ensureSafety() {
   }
 }
 
-/** In-memory job, or a finished one from `proofs/jobs/`. */
+/** In-memory job, or a finished one from `proofs/work/jobs/` (or the older `proofs/jobs/`). */
 export async function getJob(id: string): Promise<Job | null> {
   if (!ID_RE.test(id)) return null;
   const job = store.jobs.get(id);
@@ -198,7 +205,11 @@ export async function getJob(id: string): Promise<Job | null> {
   try {
     return JSON.parse(await readFile(path.join(JOB_DIR, `${id}.json`), "utf8")) as Job;
   } catch {
-    return null;
+    try {
+      return JSON.parse(await readFile(path.join(LEGACY_JOB_DIR, `${id}.json`), "utf8")) as Job;
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -316,4 +327,25 @@ async function persist(job: Job) {
   } catch {
     // Best effort: the in-memory job is still served.
   }
+  // A successful job's record also goes into its result folder, next to the proofs.
+  const dir = (job.result as { proofDir?: unknown } | undefined)?.proofDir;
+  if (job.status === "done" && typeof dir === "string" && /^proofs\/results\/[\w.-]+$/.test(dir)) {
+    await writeFile(path.join(REPO, dir, "job.json"), JSON.stringify(job, null, 1)).catch(() => {});
+  }
+  await prune().catch(() => {});
+}
+
+/**
+ * Keep the newest KEEP_JOBS job records; drop older records and the checkpoint folders of jobs
+ * that are neither among them nor queued/running.
+ */
+async function prune() {
+  const files = (await readdir(JOB_DIR)).filter((f) => f.endsWith(".json"));
+  const dated = await Promise.all(files.map(async (f) => ({ f, t: (await stat(path.join(JOB_DIR, f))).mtimeMs })));
+  dated.sort((a, b) => b.t - a.t);
+  for (const { f } of dated.slice(KEEP_JOBS)) await rm(path.join(JOB_DIR, f), { force: true });
+  const keep = new Set(dated.slice(0, KEEP_JOBS).map(({ f }) => f.slice(0, -5)));
+  for (const j of store.jobs.values()) if (j.status === "queued" || j.status === "running") keep.add(j.checkpointOf);
+  const folders = await readdir(CHECKPOINT_DIR).catch(() => [] as string[]);
+  for (const d of folders) if (ID_RE.test(d) && !keep.has(d)) await rm(path.join(CHECKPOINT_DIR, d), { recursive: true, force: true });
 }

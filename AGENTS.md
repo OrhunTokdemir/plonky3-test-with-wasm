@@ -47,7 +47,7 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
    - Each ballot gets a receipt: its group and a Merkle path in that group's receipt tree.
    - So double votes are ruled out *by the proofs*, inside a group and across group borders.
 5. **Anyone.** Verifies with keys derived independently from the circuits:
-   `verify-election <proofs/aggregate-…>` checks the signature, every group and merge proof, the
+   `verify-election <proofs/results/…>` checks the signature, every group and merge proof, the
    group chain and the receipt roots.
 6. **Each voter.** Checks their own `(nullifier, vote)` against their group's receipt root, and
    that the published group roots fold to the proven `receipt_commitment`.
@@ -120,6 +120,10 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   `merge_groups`, `verify_groups`.
 - `src/bin/verify_election.rs`: the `verify-election` CLI (independent check of a saved result,
   time and peak RAM per step; `--registrar-key` pins the official key).
+- `src/publish.rs`: where results are saved (`RESULTS_DIR`, `WORK_DIR`, `CHECKPOINTS_DIR`),
+  `result_dir`, `save_result` (aggregator and CLI), `find_proof` (new nested and old flat layout,
+  for `verify-election`), `checkpoint_dir` (confines checkpoints to `proofs/work/checkpoints/`),
+  `proofs/README.md`.
 - `src/receipts.rs`: receipt tree (`Receipts::padded` for groups with empty slots),
   `receipt_commitment(group_roots)`, `verify_receipt_in(…, group, group_roots, commitment)`,
   `verify_receipt`, `encode_path`/`decode_path`
@@ -134,12 +138,13 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 - `src/bin/aggregator.rs`: JSON stdin→stdout service run by the web job queue
   (`web/app/api/aggregate/jobs.ts`). Prints `stage: …` progress lines on stderr. Proofs come as
   byte arrays or base64. Options: `budgetGb`, `maxGroupDepth`, `parallel`, `merge`,
-  `checkpointDir` (relative, under `proofs/`; set by `jobs.ts`). The budget is lowered to
+  `checkpointDir` (a folder inside `proofs/work/checkpoints/`, set by `jobs.ts`; anything else is
+  refused because the folder is deleted after a successful run). The budget is lowered to
   `MemAvailable` at job start (response: `budgetGb`, `budgetRequestedGb`, `freeMemGb`) unless
   `AGGREGATOR_IGNORE_FREE_MEM=1`; the setup step warns when the server has less free. Peak RAM is reset and read per
-  stage (`ram.{prove,merge,derive,verify,mergeVerify}Kb`). Saves `proofs/aggregate-<hex>/`
-  (`election.json`, `group-<i>.*`, `merge-<level>-<i>.*`) and the final proof
-  `proofs/aggregate-<hex>.bin`, `<hex>` = receipt commitment. Flags for the attack UI:
+  stage (`ram.{prove,merge,derive,verify,mergeVerify}Kb`). Saves one result folder
+  `proofs/results/<date>_<time>_e<eid>_<n>-ballots_<commitment[..8]>/` (`src/publish.rs`):
+  `final.bin|json` (the final proof), `election.json`, `groups/`, `merges/`, `ballots/`. Flags for the attack UI:
   `skipPrechecks` (no native child verification, so the circuits alone must reject a bad batch)
   and `aggregateAttacks` (after the honest verify: flipped bytes in a group proof, edited
   statements, groups out of order, first group dropped, inflated tally on the merged proof; the
@@ -238,7 +243,7 @@ cargo test --release --test groups         # slow (~5 min): groups, merge, check
 cargo test --release                       # everything
 cargo test --release --no-default-features # library without recursion (what wasm uses)
 cargo run --release [-- <depth> [<turnout>]]   # CLI demo incl. groups + merge (default depth 3)
-cargo run --release --bin verify-election -- proofs/aggregate-<hex>   # independent check
+cargo run --release --bin verify-election -- proofs/results/<folder>   # independent check
 cd web && npm run wasm                     # wasm-pack build into web/public/pkg
 cd web && npm run aggregator               # cargo build --release --bin aggregator --bin verify-election
 cd web && npm run dev
@@ -287,7 +292,7 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   - `POST /api/aggregate` with
     `{ root, rootSignature, registrarKey?, electionId, depth, ballots: [{ nullifier, vote, proof (bytes or base64) }; 1..=min(2^depth, 1024)], keepAlive?, budgetGb?, merge?, maxGroupDepth?, resumeOf? }`
     returns `202 { ok, jobId, status, stage }` immediately. The server sets `checkpointDir` to
-    `proofs/jobs/<resumeOf ?? jobId>/groups` (a client-sent `checkpointDir` is refused), so
+    `proofs/work/checkpoints/<resumeOf ?? jobId>` (a client-sent `checkpointDir` is refused), so
     "Restart, reusing finished groups" skips groups an earlier job finished.
   - `GET /api/aggregate/<jobId>` returns
     `{ ok, id, depth, ballots, status: queued|running|done|error|cancelled, stage, stages[{name, at}], log[{at, line}],
@@ -316,7 +321,9 @@ Always build and test with `--release`; recursion is unusably slow in debug.
     receiptGroups[n], groupRoots[groups][8], attacks? }` with `n` = ballots in request order and
     `g` = group depth. Read the statement with `statementParts` (`lib/types.ts`).
   - Jobs run one at a time (memory). State is in memory on `globalThis`; finished jobs are also
-    written to `proofs/jobs/<jobId>.json`.
+    written to `proofs/work/jobs/<jobId>.json` (newest 50 kept, older ones and their checkpoint
+    folders pruned; `getJob` still reads the older `proofs/jobs/`), and a successful job's record
+    is copied into its result folder as `job.json`.
   - The page retries a failed poll up to 10 times (not on 404), offers "Resume job" after a
     failure, and can load any job by id. Never let one failed poll abort a multi-minute run.
 - Reports: HTML, Excel and JSON downloads built client-side from the run state. Device info is
@@ -328,9 +335,9 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   `voter-stark-report/v1` (new fields are optional, so older reports still import).
 - Time and memory estimates come from `web/app/lib/estimates.ts`; re-measure and update them
   when the circuits or FRI parameters change.
-  The final proof goes to `proofs/aggregate-<receipt-commitment>.bin` (all group and merge proofs
-  to `proofs/aggregate-<receipt-commitment>/`), each ballot to
-  `proofs/ballots/<nullifier>.bin` (`proof_store` format, with the root signature embedded).
+  Results go to `proofs/results/<…>/` (layout in `src/publish.rs` and README "Where results are
+  saved"): `final.bin` is the final proof, each ballot goes to `ballots/<nullifier>.bin`
+  (`proof_store` format, with the root signature embedded). Scratch data is in `proofs/work/`.
 - The job runner (and `/api/info`'s `git` call) strips `LD_PRELOAD` before spawning children. Editor extensions inject Node
   addons that crash it.
 - `web/public/pkg/` is generated; never edit it by hand.

@@ -138,7 +138,10 @@ export function AggregateStep({ st, agg, cores, onAggregate, onResume, onRestart
               ["Election id", parts.electionId],
               ["Voter-list root", <span key="e" className="mono wrap small">{hexDigest(parts.root)}</span>],
               ["Receipt commitment", <span key="rr" className="mono wrap small">{hexDigest(parts.commitment)}</span>],
-              ["Saved files", <span key="f" className="mono small">{r.proofDir ? `${r.proofDir}/ (election.json, group and merge proofs)` : ""}{r.proofFile ? `, final proof ${r.proofFile}` : ""}, {r.ballotFiles.length} ballots in {r.ballotDir}/</span>],
+              ["Final proof", r.proofFile
+                ? <span key="fp" className="mono small">{r.proofFile}</span>
+                : "none: the groups were kept separate (no merge), verify them together"],
+              ["Saved in", r.proofDir ? <span key="f"><span className="mono small">{r.proofDir}/</span> <span className="muted">({r.proofFile ? "final.bin, " : ""}election.json, groups/, {r.merged ? "merges/, " : ""}{r.ballotFiles.length} ballots in ballots/, job.json)</span></span> : undefined],
               ...(verifyCmd ? [["Verify it yourself", <span key="v" className="mono small wrap">{verifyCmd} <CopyButton text={verifyCmd} /></span>] as [string, ReactNode]] : []),
             ]}
           />

@@ -44,8 +44,8 @@ can check their own vote against.
         │   ◀── 202 { jobId }                                                          sort, split into groups,
         └── GET /api/aggregate/<id> ─▶ app/api/aggregate/[id]/route.ts                 prove groups, merge 2→1 …
             (poll: stage, elapsed)     ◀──── statement + receipt paths ─────────────── derive keys, verify all
-                                                                                       save proofs/aggregate-<hex>/
-                                                                                       + proofs/ballots/<nullifier>.bin
+                                                                                       save proofs/results/<…>/
+                                                                                       (final.bin, groups, ballots)
  voter-device worker (wasm)
    verify_receipt(own nullifier, own vote, own path, group, group roots, commitment)  → ✓ / ✗
 ```
@@ -54,10 +54,42 @@ Recursive aggregation runs natively because it is far too heavy for wasm. Compil
 recursion crates for wasm takes more than 35 minutes, and one group proof peaks around 2.3 GB of
 memory for 8 ballots and 9 GB for 32 (roughly linear in the group size). That is why ballots are
 split into groups: memory depends on the group size, not on the number of voters. Next.js only
-queues the aggregation as a background job and the page polls the job's stage; results are also
-kept in `proofs/jobs/<id>.json`, and finished group proofs in `proofs/jobs/<id>/groups/` so a
-stopped job can be restarted without proving them again. Ballot proving and verifying and the
+queues the aggregation as a background job and the page polls the job's stage; job records are
+kept in `proofs/work/jobs/`, and finished group proofs in `proofs/work/checkpoints/<id>/` so a
+stopped job can be restarted without proving them again (see
+[Where results are saved](#where-results-are-saved)). Ballot proving and verifying and the
 receipt checks stay in the browser.
+
+### Where results are saved
+
+Everything goes under `proofs/` (git-ignored). Every folder is created again when needed, so any
+of them can be deleted; `proofs/README.md` repeats this table.
+
+```
+proofs/
+  results/<date>_<time>_e<election>_<n>-ballots_<commitment[..8]>/   one folder per election
+    final.bin      THE final proof (merged; or the only group's proof)
+    final.json     its public statement (root, election id, tally, receipt commitment, count)
+    election.json  signed election + group receipt roots: where verify-election starts
+    groups/        one proof + statement per group
+    merges/        the merge tree; its top proof is final.bin (absent without merging)
+    ballots/       this election's ballot proofs, one per nullifier
+    job.json       the web app's job record (log, timings, memory)
+  work/
+    jobs/          web job records, newest 50 kept
+    checkpoints/   finished groups of a running or failed job; removed after success
+```
+
+| If you delete… | Effect |
+|---|---|
+| a folder in `results/` | That result is gone; nothing else depends on it. |
+| `work/jobs/` | Old job ids can no longer be loaded in the web app. |
+| `work/checkpoints/` | "Restart, reusing finished groups" proves those groups again. |
+| `aggregate-*`, `ballots/`, `jobs/` directly under `proofs/` | Older layout, no longer written; `verify-election` still reads old `aggregate-<hex>/` folders. |
+
+Check any result: `cargo run --release --bin verify-election -- proofs/results/<folder>`. Upload
+`final.bin` to Ethereum with `chain/` (`voter-chain upload --proof …/final.bin` reads the receipt
+commitment from `final.json` beside it).
 
 ### How double voting is ruled out across groups
 
@@ -98,13 +130,14 @@ machine it often proves one 32-slot group at a time (≈9 GB) instead of two. Se
 | `src/stark.rs` | ZK uni-stark config (hiding FRI, salted Merkle), `prove_eligibility` / `verify_eligibility_at(depth)` |
 | `src/hash.rs`, `src/tree.rs` | Native Poseidon2 hashes (leaf, compress, nullifier, receipt leaf) and the Merkle tree (`MIN_DEPTH..=MAX_DEPTH`, `RECOMMENDED_MAX_DEPTH`, `MAX_TURNOUT_DEPTH`, `MAX_GROUP_DEPTH`) |
 | `src/registry.rs`, `src/ballot.rs` | Registrar (ML-DSA-65 signed root), `BallotBox` (verify, nullifier set, tally) |
-| `src/proof_store.rs` | Portable ballot files `proofs/ballots/<nullifier>.bin` |
+| `src/proof_store.rs` | Portable ballot files `<result folder>/ballots/<nullifier>.bin` |
+| `src/publish.rs` | Where results are saved: `proofs/results/<…>/` (final proof, groups, merges, ballots) and `proofs/work/` |
 | `src/receipts.rs` | Receipt trees (one per group), `receipt_commitment`, `verify_receipt_in`, path encoding for wasm/JSON |
 | `src/aggregate.rs` | *(feature `aggregation`)* recursion configs, the group circuit (sorted keys, masked empty slots), `GroupProver`, `AggregateStatement`, `AggregateVerifier::derive_group(tree_depth, group_depth)` |
 | `src/merge.rs` | *(feature `aggregation`)* 2→1 merge proofs via state-transition composition, `merge_all`, `verify_tree` |
 | `src/election.rs` | *(feature `aggregation`)* budget planner, sort and split, parallel group proving, checkpoints, `merge_groups`, `verify_groups` |
 | `src/bin/aggregator.rs` | *(feature `aggregation`)* JSON stdin→stdout aggregator used by the web app |
-| `src/bin/verify_election.rs` | *(feature `aggregation`)* `verify-election <proofs/aggregate-…>`: independent check of a published result |
+| `src/bin/verify_election.rs` | *(feature `aggregation`)* `verify-election <proofs/results/…>`: independent check of a published result |
 | `src/main.rs` | CLI demo: register, vote, attacks, stored proof, aggregation, receipts, tally |
 | `tests/negative.rs` | Soundness and negative tests for ballots (15) |
 | `tests/depth.rs` | Runtime tree depth: every depth 1–16 proves/verifies, depth bound to the signature (5) |
@@ -285,7 +318,8 @@ Measured on the development machine, single-threaded native unless noted:
   and about 2 hours on an 8-core machine. Deeper trees (up to 2^16 registered voters) are
   supported for registration and ballots; their turnout per aggregation is still capped.
 - **Job state is in memory:** the job queue lives in the Next.js server process; finished
-  results persist in `proofs/jobs/`; a job still running when the server stops is killed, not resumed.
+  jobs persist in `proofs/work/jobs/`; a job still running when the server stops is killed, not
+  resumed (its finished groups stay in `proofs/work/checkpoints/` for a restart).
 - **Dev tooling:** tools that `LD_PRELOAD` a Node addon into `next dev`, such as the Console
   Ninja extension, would crash the native child process. The API route strips `LD_PRELOAD`.
 

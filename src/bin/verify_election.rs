@@ -1,11 +1,12 @@
 //! `verify-election`: check a published election result without trusting the aggregator.
 //!
 //! ```text
-//! cargo run --release --bin verify-election -- proofs/aggregate-<hex> [--registrar-key <key.bin>]
+//! cargo run --release --bin verify-election -- proofs/results/<folder> [--registrar-key <key.bin>]
 //! ```
 //!
-//! Reads the folder the aggregator wrote (`election.json`, `group-<i>.bin/.json`,
-//! `merge-<level>-<i>.bin/.json`) and checks, from scratch:
+//! Reads the result folder the aggregator wrote (`election.json`, `final.bin|json`,
+//! `groups/group-<i>.bin|json`, `merges/merge-<level>-<i>.bin|json`; older flat
+//! `proofs/aggregate-<hex>/` folders too) and checks, from scratch:
 //! 1. the registrar's ML-DSA-65 signature over `(election id, depth, root)`; with
 //!    `--registrar-key`, that the key is exactly the official one (otherwise compare
 //!    `sha256sum <dir>/registrar-key.bin` with the published fingerprint yourself);
@@ -15,7 +16,9 @@
 //! 4. the merge tree, if any: every merge key rebuilt here, every merged proof verified, and the
 //!    single final statement equal to the chain of the groups;
 //! 5. that the published group receipt roots fold to the proven receipt commitment (what voters
-//!    check their receipts against).
+//!    check their receipts against);
+//! 6. that `final.bin` (if present) is exactly the root of the merge tree, or the only group's
+//!    proof, and `final.json` its statement.
 //!
 //! Prints time and peak memory per step; exit code 0 = valid, 1 = invalid, 2 = usage/IO error.
 
@@ -32,6 +35,7 @@ use voter_stark::election::verify_groups;
 use voter_stark::hash::{DIGEST, Digest, F};
 use voter_stark::merge;
 use voter_stark::package::decode_key;
+use voter_stark::publish::{self, FINAL, GROUPS_SUBDIR, MERGES_SUBDIR};
 use voter_stark::receipts::receipt_commitment;
 use voter_stark::registry::SignedRoot;
 use voter_stark::tree::{MAX_GROUP_DEPTH, depth_supported};
@@ -61,14 +65,14 @@ fn main() -> ExitCode {
         match a.as_str() {
             "--registrar-key" => official_key = it.next().cloned(),
             "-h" | "--help" => {
-                eprintln!("usage: verify-election <proofs/aggregate-…> [--registrar-key <official key file>]");
+                eprintln!("usage: verify-election <proofs/results/<folder>> [--registrar-key <official key file>]");
                 return ExitCode::from(2);
             }
             _ => dir = Some(PathBuf::from(a)),
         }
     }
     let Some(dir) = dir else {
-        eprintln!("usage: verify-election <proofs/aggregate-…> [--registrar-key <official key file>]");
+        eprintln!("usage: verify-election <proofs/results/<folder>> [--registrar-key <official key file>]");
         return ExitCode::from(2);
     };
     match run(&dir, official_key.as_deref()) {
@@ -118,7 +122,7 @@ fn run(dir: &Path, official_key: Option<&str>) -> Result<bool, String> {
 
     // 2. Group key, derived from the circuit alone.
     let groups = (0..e.groups)
-        .map(|i| load(dir, &format!("group-{i}")))
+        .map(|i| load(&publish::find_proof(dir, GROUPS_SUBDIR, &format!("group-{i}"))))
         .collect::<Result<Vec<_>, _>>()?;
     reset_peak();
     let t = Instant::now();
@@ -155,7 +159,11 @@ fn run(dir: &Path, official_key: Option<&str>) -> Result<bool, String> {
         for lvl in 1..=levels {
             let (pairs, carry) = merge::pairs(width);
             width = pairs.len() + carry as usize;
-            tree.push((0..width).map(|i| load(dir, &format!("merge-{lvl}-{i}"))).collect::<Result<Vec<_>, _>>()?);
+            tree.push(
+                (0..width)
+                    .map(|i| load(&publish::find_proof(dir, MERGES_SUBDIR, &format!("merge-{lvl}-{i}"))))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
         }
         reset_peak();
         let t = Instant::now();
@@ -166,6 +174,35 @@ fn run(dir: &Path, official_key: Option<&str>) -> Result<bool, String> {
             merged.as_ref().is_ok_and(|st| *st == statement),
             &merged.err().unwrap_or_default(),
         );
+    }
+
+    // 6. `final.bin`: the very proof at the top (merge root, or the only group).
+    let final_path = dir.join(format!("{FINAL}.bin"));
+    if final_path.exists() {
+        let top = if e.merged.is_some() {
+            let mut width = e.groups;
+            let mut lvl = 0;
+            while width > 1 {
+                let (pairs, carry) = merge::pairs(width);
+                width = pairs.len() + carry as usize;
+                lvl += 1;
+            }
+            publish::find_proof(dir, MERGES_SUBDIR, &format!("merge-{lvl}-0"))
+        } else {
+            publish::find_proof(dir, GROUPS_SUBDIR, "group-0")
+        };
+        let same_proof = std::fs::read(&final_path).ok() == std::fs::read(top.with_extension("bin")).ok();
+        let final_statement = std::fs::read(dir.join(format!("{FINAL}.json")))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<u32>>(&b).ok())
+            .and_then(|v| AggregateStatement::from_u32s(&v));
+        ok &= check(
+            "final.bin is the top proof and final.json its statement",
+            same_proof && (e.merged.is_some() || e.groups == 1) && final_statement == Some(statement),
+            "",
+        );
+    } else if e.merged.is_some() || e.groups == 1 {
+        println!("note  no final.bin here (older layout): the top proof is the last merge or the only group");
     }
 
     // 5. Group receipt roots → receipt commitment.
@@ -186,13 +223,14 @@ fn run(dir: &Path, official_key: Option<&str>) -> Result<bool, String> {
     Ok(ok)
 }
 
-/// A published proof and its statement (`<name>.bin`, `<name>.json`).
-fn load(dir: &Path, name: &str) -> Result<(Arc<AggProof>, AggregateStatement), String> {
-    let bytes = std::fs::read(dir.join(format!("{name}.bin"))).map_err(|e| format!("{name}.bin: {e}"))?;
-    let proof = deserialize_agg(&bytes).ok_or_else(|| format!("{name}.bin: not a proof"))?;
-    let json: Vec<u32> = serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).map_err(|e| format!("{name}.json: {e}"))?)
-        .map_err(|e| format!("{name}.json: {e}"))?;
-    let st = AggregateStatement::from_u32s(&json).ok_or_else(|| format!("{name}.json: bad statement"))?;
+/// A published proof and its statement (`<path>.bin`, `<path>.json`).
+fn load(path: &Path) -> Result<(Arc<AggProof>, AggregateStatement), String> {
+    let (bin, json) = (path.with_extension("bin"), path.with_extension("json"));
+    let bytes = std::fs::read(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    let proof = deserialize_agg(&bytes).ok_or_else(|| format!("{}: not a proof", bin.display()))?;
+    let json: Vec<u32> = serde_json::from_slice(&std::fs::read(&json).map_err(|e| format!("{}: {e}", json.display()))?)
+        .map_err(|e| format!("{}: {e}", json.display()))?;
+    let st = AggregateStatement::from_u32s(&json).ok_or_else(|| format!("{}: bad statement", path.display()))?;
     Ok((Arc::new(proof), st))
 }
 

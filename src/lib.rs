@@ -22,6 +22,7 @@ pub mod hash;
 pub mod merge;
 pub mod package;
 pub mod proof_store;
+pub mod publish;
 pub mod receipts;
 pub mod registry;
 pub mod stark;
