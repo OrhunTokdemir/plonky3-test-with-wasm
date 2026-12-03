@@ -1,5 +1,7 @@
 # voter_stark
 
+[![CI](https://github.com/OrhunTokdemir/plonky3-test-with-wasm/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/OrhunTokdemir/plonky3-test-with-wasm/actions/workflows/ci.yml)
+
 Proof of concept: **private, post-quantum voter-eligibility proofs** with zero-knowledge STARKs
 ([Plonky3](https://github.com/Plonky3/Plonky3)), generated and verified **in the browser via
 WebAssembly**, plus **recursive aggregation** of all ballot proofs into one proof that every voter
