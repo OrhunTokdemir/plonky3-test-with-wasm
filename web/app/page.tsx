@@ -20,7 +20,7 @@ import {
   BENCH_BALLOTS, benchmarkDepths, newSession, onJobsChanged, proveAll, runningJobs, stopJob, updateServerJob, type Session,
 } from "./lib/stages";
 import { emptySuite, runSuite, type SuiteState } from "./lib/suite";
-import { emptyState, type ServerInfo, type Stage } from "./lib/types";
+import { DEFAULT_CPU, emptyState, type CpuSettings, type ServerInfo, type Stage } from "./lib/types";
 import { verdict } from "./lib/verdict";
 import { call, errText, fetchJson, spawn, terminate } from "./lib/workers";
 
@@ -40,8 +40,16 @@ const MODES: { id: Mode; label: string; hint: string }[] = [
 ];
 type Prefs = {
   depth: number; turnout: number; budgetGb: number; merge: boolean; workers: number; pattern: string; deviceNotes: string; includePrivate: boolean; mode: Mode;
-  keepAlive: boolean;
+  keepAlive: boolean; cpu: CpuSettings;
 };
+
+/** Saved CPU settings, if well-formed (the server re-checks the limits). */
+function cpuPref(v: unknown): CpuSettings | null {
+  const c = v as Partial<CpuSettings> | undefined;
+  if (!c || typeof c !== "object") return null;
+  if (typeof c.lowPriority !== "boolean" || typeof c.thermalGuard !== "boolean" || !Number.isInteger(c.pauseAtC) || !Number.isInteger(c.resumeAtC)) return null;
+  return { lowPriority: c.lowPriority, thermalGuard: c.thermalGuard, pauseAtC: c.pauseAtC!, resumeAtC: c.resumeAtC! };
+}
 
 function readPrefs(): Partial<Prefs> {
   try {
@@ -59,7 +67,7 @@ export default function Home() {
   const [range, setRange] = useState({ min: 1, max: 16, recommended: 10 });
   const [depth, setDepth] = useState(1);
   const [turnout, setTurnoutRaw] = useState(2);
-  const [agg, setAgg] = useState({ budgetGb: DEFAULT_BUDGET_GB, merge: true });
+  const [agg, setAgg] = useState({ budgetGb: DEFAULT_BUDGET_GB, merge: true, cpu: { ...DEFAULT_CPU } });
   const [confirmEl, ask] = useConfirm();
   const [workers, setWorkers] = useState(4);
   const [cores, setCores] = useState(8);
@@ -102,7 +110,8 @@ export default function Home() {
     setCores(hc);
     if (typeof p.depth === "number") setDepth(p.depth);
     if (typeof p.turnout === "number") setTurnoutRaw(p.turnout);
-    if (typeof p.budgetGb === "number" && typeof p.merge === "boolean") setAgg({ budgetGb: p.budgetGb, merge: p.merge });
+    const cpu = cpuPref(p.cpu) ?? { ...DEFAULT_CPU };
+    setAgg(typeof p.budgetGb === "number" && typeof p.merge === "boolean" ? { budgetGb: p.budgetGb, merge: p.merge, cpu } : { budgetGb: DEFAULT_BUDGET_GB, merge: true, cpu });
     setWorkers(typeof p.workers === "number" ? p.workers : Math.min(hc, 8));
     if (typeof p.pattern === "string") setPattern(p.pattern);
     if (typeof p.deviceNotes === "string") setDeviceNotes(p.deviceNotes);
@@ -125,7 +134,7 @@ export default function Home() {
   useEffect(() => {
     if (!prefsLoaded) return;
     try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, turnout, budgetGb: agg.budgetGb, merge: agg.merge, workers, pattern, deviceNotes, includePrivate, mode, keepAlive } satisfies Prefs));
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, turnout, budgetGb: agg.budgetGb, merge: agg.merge, cpu: agg.cpu, workers, pattern, deviceNotes, includePrivate, mode, keepAlive } satisfies Prefs));
     } catch {
       // Private mode or blocked storage: settings just aren't remembered.
     }
@@ -142,6 +151,7 @@ export default function Home() {
   useEffect(() => {
     aggOptions.budgetGb = agg.budgetGb;
     aggOptions.merge = agg.merge;
+    jobOptions.cpu = { ...agg.cpu };
   }, [agg]);
 
   // Server jobs: re-render on changes; stop them when the page closes (unless kept alive).
@@ -346,6 +356,11 @@ export default function Home() {
               setKeepAlive(on);
               updateServerJob(j.jobId, { keepAlive: on }).catch((x) => log(R, "server", errText(x), "error"));
             }}
+            onThermalGuard={(on) =>
+              updateServerJob(j.jobId, { thermalGuard: on })
+                .then(() => log(R, "server", `job ${j.jobId.slice(0, 8)}: thermal guard ${on ? "on" : "off (resumed if it was paused)"}`, on ? "info" : "warn"))
+                .catch((x) => log(R, "server", errText(x), "error"))
+            }
           />
         ))}
         <ServerLine info={server} error={serverErr} />
@@ -366,6 +381,7 @@ export default function Home() {
             setAgg={setAgg}
             cores={cores}
             serverFreeGb={server ? server.freeMemBytes / 1024 ** 3 : undefined}
+            thermal={server ? { sensor: server.thermalSensor ?? null, tempC: server.cpuTempC ?? null, windows: server.os.startsWith("Windows") } : undefined}
             range={range}
             workers={nWorkers}
             setWorkers={setWorkers}

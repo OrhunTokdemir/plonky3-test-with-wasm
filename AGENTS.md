@@ -167,6 +167,9 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   registrar; returns that voter's path), `verify_receipt(nf, vote, path, group, group_roots,
   commitment)`, `min_depth`/`max_depth`/`default_depth`/`recommended_max_depth`/
   `max_turnout_depth`/`max_group_depth`).
+- `web/app/api/aggregate/jobs.ts`: the background job queue (API contract under Web notes).
+  `platform.ts` next to it holds everything OS-specific about CPU protection: temperature
+  sensors, pause/resume, low priority and the leftover-aggregator check (Linux and Windows).
 - `web/public/worker.js`: worker commands.
   - `ping` (depth limits), `setup { depth, voters }` (also returns `registrarKey`, `fingerprint`,
     and `paths` only for the listed voters: all paths at depth 16 would be ~37 MB), `paths`.
@@ -216,7 +219,11 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
       - the time limit with +10 min / No limit;
       - "keep running if I close this page";
       - copyable `kill <pid>` / `kill -9 <pid>` / `ps -p` commands, with `pgrep` / `pkill` folded
-        further.
+        further;
+      - the "Pause when the CPU is hot" checkbox (PATCH `thermalGuard`).
+
+      The line also shows the CPU temperature. While the thermal guard holds the job it shows
+      "⏸ Paused for cooling" and a **▶ Resume now** button, which switches the guard off.
 
       It replaces the header's "Running: … [Cancel]" line while the job runs. Keep it compact; it
       must not push the page content down.
@@ -350,16 +357,38 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   `web/node_modules/next/dist/docs/` before using Next-specific APIs.
 - API contract (background job, never runs recursion in wasm):
   - `POST /api/aggregate` with
-    `{ root, rootSignature, registrarKey?, electionId, depth, ballots: [{ nullifier, vote, proof (bytes or base64) }; 1..=min(2^depth, 1024)], keepAlive?, budgetGb?, merge?, maxGroupDepth?, resumeOf? }`
+    `{ root, rootSignature, registrarKey?, electionId, depth, ballots: [{ nullifier, vote, proof (bytes or base64) }; 1..=min(2^depth, 1024)], keepAlive?, budgetGb?, merge?, maxGroupDepth?, resumeOf?, cpu? }`
     returns `202 { ok, jobId, status, stage }` immediately. The server sets `checkpointDir` to
     `proofs/work/checkpoints/<resumeOf ?? jobId>` (a client-sent `checkpointDir` is refused), so
     "Restart, reusing finished groups" skips groups an earlier job finished.
   - `GET /api/aggregate/<jobId>` returns
     `{ ok, id, depth, ballots, status: queued|running|done|error|cancelled, stage, stages[{name, at}], log[{at, line}],
-    pid?, limitMs, deadlineAt?, keepAlive, lastPolledAt, cancelReason?, elapsedMs, result?, error? }`
+    pid?, limitMs, deadlineAt?, keepAlive, lastPolledAt, cancelReason?, elapsedMs, cpu, cpuTempC?, cpuSensor?,
+    paused?{since, tempC, stage}, pausedMs, pauses, result?, error? }`
     (`log` = last 200 aggregator stderr lines). Every GET counts as "a page is watching".
   - `DELETE /api/aggregate/<jobId>` stops the job (SIGTERM, then SIGKILL after 5 s).
-  - `PATCH /api/aggregate/<jobId>` with `{ extendMinutes?: 1..120, noLimit?: true, keepAlive?: boolean }`.
+  - `PATCH /api/aggregate/<jobId>` with `{ extendMinutes?: 1..120, noLimit?: true, keepAlive?: boolean, thermalGuard?: boolean }`.
+    `thermalGuard: false` resumes a paused job at once ("Resume now").
+  - **CPU protection** (`jobs.ts` and `platform.ts`; settings `CpuSettings` in `lib/types.ts`):
+    - the optional POST `cpu: { lowPriority?, thermalGuard?, pauseAtC? 60..=100, resumeAtC? 40..=pauseAtC−5 }`
+      defaults to both on, 90/75; `route.ts` validates it, and it stays in the server (never
+      sent to the aggregator);
+    - **low priority:** `os.setPriority(pid, 10)` right after spawn (nice 10 / `BELOW_NORMAL`);
+    - **thermal guard:** reads the temperature every 2 s (`platform.ts`: `readCpuTemp`), pauses
+      after 2 readings ≥ `pauseAtC` (SIGSTOP; Windows: `NtSuspendProcess` through a
+      PowerShell helper), and resumes at ≤ `resumeAtC`;
+    - the watchdog skips the time limit while paused, and the resume moves `deadlineAt` by the
+      paused time;
+    - heat never cancels a job;
+    - `AGGREGATOR_FAKE_CPU_TEMP_FILE=<file>` replaces the sensor (tests; a missing file = no
+      sensor).
+    - **Every pause must be undone before a kill.** A Unix SIGTERM to a stopped process waits for
+      SIGCONT, so `cancelJob` and the exit hook call `resumeSync` first.
+    - While an aggregator runs, `proofs/work/active-aggregator.json` holds
+      `{ pid, startTicks, bin }`. Once per server process (the first job, or `/api/info`),
+      `stopLeftover` checks for a leftover from a hard-killed server: if it is still alive with
+      the same start time and binary, it gets SIGCONT (its parent watchdog then exits), then
+      SIGKILL after 3 s. It never touches a child of this server.
   - `POST /api/aggregate/<jobId>/stop` is the `sendBeacon` target on `pagehide`; it ignores
     keep-alive jobs.
   - Optional POST fields `skipPrechecks`, `aggregateAttacks`, `registrarKey`, `budgetGb`, `merge`
@@ -371,9 +400,10 @@ Always build and test with `--release`; recursion is unusably slow in debug.
       `lib/estimates.ts`), or `AGGREGATOR_TIME_LIMIT_S`;
     - on SIGINT/SIGTERM/SIGHUP/exit of the Node server.
 
-    A hard-killed server is covered by the aggregator's parent watchdog. Each of these paths
-    was verified by hand. The page's Cancel button also stops running server jobs.
-  - `GET /api/info` returns the server's CPU model, cores, RAM, OS, Node, aggregator build time and git commit.
+    A hard-killed server is covered by the aggregator's parent watchdog, and a paused aggregator
+    (watchdog frozen) by the leftover check above. Each of these paths was verified by hand. The page's Cancel button also stops running server jobs.
+  - `GET /api/info` returns the server's CPU model, cores, RAM, OS, Node, aggregator build time, git commit,
+    and `cpuTempC` / `thermalSensor` (null: no sensor, the thermal guard is unavailable).
   - `result` is the aggregator's output: `{ ok, depth, turnout, groupDepth, parallel, merge, budgetGb,
     aggregateMs, buildMs, deriveMs, verifyMs, peakRssKb?, ram, verify, groups[{ statement, ballots,
     proofFile, proofBytes, proveMs, resumed }], merged?{ levels, mergeMs, deriveVerifyMs, verify },
@@ -417,6 +447,13 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   up each group.
 - Two different voters with the same 62-bit nullifier key (about 2^-42 at 1,024 ballots) make
   the aggregation fail (`KeyCollision`); they never let a double vote through.
+- Windows gaps:
+  - the aggregator's parent watchdog (`watch_parent`) is Unix-only, so after a hard-killed
+    server it runs on until the next server start stops it (leftover check);
+  - the `MemAvailable` budget cap is Linux-only;
+  - `publish::stamp()` falls back to UTC;
+  - the CPU protection's Windows paths (PowerShell helper, WMI sensors, suspend/resume) are
+    type-checked but were tested only on Linux, so check them on a real Windows machine.
 - The time estimates are measured up to 128 ballots (4 groups of 32, 2 at once, 16.2 GB peak,
   stop and restart from checkpoints verified in the browser) and extrapolated beyond; re-measure
   a full 1,024-ballot run and update `lib/estimates.ts`.

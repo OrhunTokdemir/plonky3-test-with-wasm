@@ -2,18 +2,20 @@
 
 import { DEFAULT_BUDGET_GB, MAX_TURNOUT, RUN_PRESETS, aggPlan, fmtEstimate, planText, runSeconds } from "../../lib/estimates";
 import { fmtMs, hexDigest } from "../../lib/format";
-import type { AppState } from "../../lib/types";
+import { CPU_LIMITS, DEFAULT_CPU, cpuProfile, cpuSummary, type AppState, type CpuSettings } from "../../lib/types";
 import { Explainer } from "../Explainer";
 import { Term } from "../Term";
 import { CopyButton, KV } from "../ui";
 
 export type DepthRange = { min: number; max: number; recommended: number };
-export type AggSettings = { budgetGb: number; merge: boolean };
+export type AggSettings = { budgetGb: number; merge: boolean; cpu: CpuSettings };
+/** The server's CPU temperature sensor, from /api/info. */
+export type ThermalInfo = { sensor: string | null; tempC: number | null; windows: boolean };
 
 /** Voter-list leaves shown in the table (a depth-16 list has 65 536). */
 const LEAVES_SHOWN = 64;
 
-export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAgg, range, workers, cores, serverFreeGb, onCreate, onRunAll, busy }: {
+export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAgg, range, workers, cores, serverFreeGb, thermal, onCreate, onRunAll, busy }: {
   st: AppState;
   depth: number;
   setDepth: (d: number) => void;
@@ -26,6 +28,7 @@ export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAg
   cores: number;
   /** Free memory on the server when the page loaded (GB), if known. */
   serverFreeGb?: number;
+  thermal?: ThermalInfo;
   onCreate: () => void;
   onRunAll: () => void;
   busy: boolean;
@@ -74,7 +77,7 @@ export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAg
         })}
       </div>
       <details className="advanced" open={experimental || undefined}>
-        <summary>Advanced: tree depth, turnout, server memory</summary>
+        <summary>Advanced: tree depth, turnout, server memory, CPU protection</summary>
         <div className="controls">
           <label>
             Tree depth{" "}
@@ -102,9 +105,11 @@ export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAg
           Ballots are sorted by nullifier and split into groups of at most 32; each group gets its own proof, then the group proofs are merged pairwise
           into one. The budget decides the group size and how many groups are proven at once (default {DEFAULT_BUDGET_GB} GB for a 32 GB machine).
         </p>
+        <CpuProtection cpu={agg.cpu} setCpu={(cpu) => setAgg({ ...agg, cpu })} thermal={thermal} busy={busy} />
       </details>
       <p className="summary-line">
-        Plan: {turnout.toLocaleString("en")} ballots → {planText(plan)} · {fmtEstimate(total)} in total · peak ≈{plan.ramGb.toFixed(1)} GB server memory
+        Plan: {turnout.toLocaleString("en")} ballots → {planText(plan)} · {fmtEstimate(total)} in total · peak ≈{plan.ramGb.toFixed(1)} GB server memory ·{" "}
+        {cpuSummary(agg.cpu)}
       </p>
       {serverFreeGb != null && serverFreeGb < plan.ramGb + 0.5 && (
         <p className="warn-text">
@@ -189,5 +194,77 @@ export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAg
         </>
       )}
     </>
+  );
+}
+
+/** Advanced → CPU protection: profile, thermal guard, low priority. Applies to every server job (run, security tests, benchmarks). */
+function CpuProtection({ cpu, setCpu, thermal, busy }: { cpu: CpuSettings; setCpu: (c: CpuSettings) => void; thermal?: ThermalInfo; busy: boolean }) {
+  const profile = cpuProfile(cpu);
+  const { pauseMin, pauseMax, resumeMin, gap } = CPU_LIMITS;
+  const clampInt = (v: string, lo: number, hi: number, dflt: number) => Math.max(lo, Math.min(hi, Math.round(Number(v)) || dflt));
+  const sensor =
+    thermal === undefined ? null : thermal.sensor ? (
+      <span className="muted small">
+        sensor {thermal.sensor}
+        {thermal.tempC != null && <>, now {Math.round(thermal.tempC)} °C</>}
+      </span>
+    ) : (
+      <span className="warn-text small">
+        ⚠ No CPU temperature sensor on this server: not available
+        {thermal.windows && " (install and run LibreHardwareMonitor to enable it)"}.
+      </span>
+    );
+  return (
+    <fieldset className="cpu-protection">
+      <legend>CPU protection (server aggregation)</legend>
+      <div className="controls" role="radiogroup" aria-label="CPU protection profile">
+        <label className="check">
+          <input type="radio" name="cpu-profile" checked={profile === "protected"} disabled={busy} onChange={() => setCpu({ ...DEFAULT_CPU })} /> Protected (default)
+        </label>
+        <label className="check">
+          <input type="radio" name="cpu-profile" checked={profile === "performance"} disabled={busy} onChange={() => setCpu({ ...cpu, lowPriority: false, thermalGuard: false })} />{" "}
+          High performance
+        </label>
+        <label className="check">
+          <input type="radio" name="cpu-profile" checked={profile === "custom"} readOnly disabled /> Custom
+        </label>
+      </div>
+      <div className="controls">
+        <label className="check">
+          <input type="checkbox" checked={cpu.thermalGuard} disabled={busy} onChange={(x) => setCpu({ ...cpu, thermalGuard: x.target.checked })} /> Pause when the CPU is hot:
+        </label>
+        <label>
+          pause at{" "}
+          <input
+            type="number" min={pauseMin} max={pauseMax} value={cpu.pauseAtC} disabled={busy || !cpu.thermalGuard}
+            onChange={(x) => {
+              const pauseAtC = clampInt(x.target.value, pauseMin, pauseMax, DEFAULT_CPU.pauseAtC);
+              setCpu({ ...cpu, pauseAtC, resumeAtC: Math.min(cpu.resumeAtC, pauseAtC - gap) });
+            }}
+          />{" "}
+          °C
+        </label>
+        <label>
+          resume at{" "}
+          <input
+            type="number" min={resumeMin} max={cpu.pauseAtC - gap} value={cpu.resumeAtC} disabled={busy || !cpu.thermalGuard}
+            onChange={(x) => setCpu({ ...cpu, resumeAtC: clampInt(x.target.value, resumeMin, cpu.pauseAtC - gap, DEFAULT_CPU.resumeAtC) })}
+          />{" "}
+          °C
+        </label>
+        {sensor}
+      </div>
+      <div className="controls">
+        <label className="check">
+          <input type="checkbox" checked={cpu.lowPriority} disabled={busy} onChange={(x) => setCpu({ ...cpu, lowPriority: x.target.checked })} /> Low priority
+        </label>
+        <span className="muted small">the aggregator yields to programs you use (below normal, nice 10)</span>
+      </div>
+      <p className="muted small">
+        A long aggregation keeps CPU cores at 100% for hours. The thermal guard pauses the aggregator while the CPU is at or above the pause
+        temperature and resumes it once it has cooled; paused time does not count against the time limit, and heat never cancels a job. High
+        performance turns both off. These settings apply to every server job (run, security tests, benchmarks).
+      </p>
+    </fieldset>
   );
 }

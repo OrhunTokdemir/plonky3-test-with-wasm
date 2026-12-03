@@ -14,7 +14,7 @@ const OPEN_KEY = "voter-stark-jobbar-open";
  * "Job details" toggle. The details (time limit, keep running, Linux kill commands with the
  * process id) fold out below the line; closed by default, the choice is remembered.
  */
-export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimit, onKeepAlive }: {
+export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimit, onKeepAlive, onThermalGuard }: {
   job: JobState;
   /** What the page is doing, e.g. "building the aggregate proof". */
   label: string | null;
@@ -23,6 +23,8 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
   onExtend: (minutes: number) => void;
   onNoLimit: () => void;
   onKeepAlive: (on: boolean) => void;
+  /** Switch the job's thermal guard; off also resumes a paused job ("Resume now"). */
+  onThermalGuard: (on: boolean) => void;
 }) {
   useTicker(true, 1000);
   const [open, setOpen] = useState(false);
@@ -47,7 +49,9 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
 
   const now = Date.now();
   const elapsed = job.startedAt ? now - job.startedAt : 0;
-  const left = job.deadlineAt ? Math.max(0, job.deadlineAt - now) : null;
+  const paused = job.paused ?? null;
+  // While paused the server holds the deadline still and moves it on resume.
+  const left = job.deadlineAt ? Math.max(0, job.deadlineAt - (paused ? paused.since : now)) : null;
   const nearLimit = !!job.limitMs && left !== null && left < job.limitMs * 0.2;
   const pid = job.pid;
   const commands: [string, string][] = pid
@@ -69,11 +73,23 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
           <Spinner /> {label ? <span className="job-bar-label">Running: {label} · </span> : null}server job <span className="mono">{job.jobId.slice(0, 8)}</span>
           {" · "}
           {job.status === "queued" ? "queued" : <>pid <b className="mono">{pid ?? "–"}</b> · {fmtMs(elapsed)}</>}
-          {left !== null && <span className={nearLimit ? "warn-text" : "muted"}> · {fmtMs(left)} left</span>}
+          {paused ? (
+            <span className="warn-text">
+              {" · "}⏸ Paused for cooling: CPU {Math.round(job.cpuTempC ?? paused.tempC)} °C, resumes at {job.cpu?.resumeAtC ?? "–"} °C ({fmtMs(now - paused.since)}, time limit paused)
+            </span>
+          ) : (
+            job.cpuTempC != null && <span className="muted"> · CPU {Math.round(job.cpuTempC)} °C</span>
+          )}
+          {left !== null && !paused && <span className={nearLimit ? "warn-text" : "muted"}> · {fmtMs(left)} left</span>}
           {job.limitMs === null && <span className="muted"> · no time limit</span>}
           {stopping && <span className="warn-text"> · {stopping}</span>}
         </span>
         <span className="spacer" />
+        {paused && (
+          <button className="btn small" title="Resume the aggregator now and stop guarding the temperature for this job" onClick={() => onThermalGuard(false)}>
+            ▶ Resume now
+          </button>
+        )}
         <button
           className="btn danger small"
           disabled={stopping !== null}
@@ -113,6 +129,19 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
             <button className="btn small" onClick={() => onExtend(10)}>+10 min</button>
             <button className="btn small" onClick={onNoLimit} disabled={job.limitMs === null}>No limit</button>
           </div>
+          {job.cpu && (
+            <div className="job-details-row">
+              <label className="check">
+                <input type="checkbox" checked={job.cpu.thermalGuard} onChange={(e) => onThermalGuard(e.target.checked)} /> Pause when the CPU is hot
+              </label>
+              <span className="muted small">
+                pause at {job.cpu.pauseAtC} °C, resume at {job.cpu.resumeAtC} °C ·{" "}
+                {job.cpuSensor ? `sensor ${job.cpuSensor}` : "no temperature sensor on this server"}
+                {job.pauses ? ` · paused ${job.pauses}× so far, ${fmtMs(job.pausedMs ?? 0)} in all` : ""} ·{" "}
+                {job.cpu.lowPriority ? "low priority" : "normal priority"}
+              </span>
+            </div>
+          )}
           <div className="job-details-row">
             <label className="check">
               <input type="checkbox" checked={keepAlive} onChange={(e) => onKeepAlive(e.target.checked)} /> keep running if I close this page

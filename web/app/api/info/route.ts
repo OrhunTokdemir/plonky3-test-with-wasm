@@ -4,7 +4,8 @@
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import os from "node:os";
-import { BIN, REPO } from "../aggregate/jobs";
+import { BIN, REPO, checkLeftovers } from "../aggregate/jobs";
+import { readCpuTempOnce } from "../aggregate/platform";
 
 export const runtime = "nodejs";
 
@@ -20,7 +21,9 @@ function gitCommit(): Promise<string | null> {
 
 export async function GET() {
   const cpus = os.cpus();
-  const [commit, bin] = await Promise.all([gitCommit(), stat(BIN).catch(() => null)]);
+  // Opening the page also stops an aggregator a hard-killed earlier server left behind (jobs.ts).
+  void checkLeftovers();
+  const [commit, bin, temp] = await Promise.all([gitCommit(), stat(BIN).catch(() => null), readCpuTempOnce().catch(() => null)]);
   return Response.json(
     {
       ok: true,
@@ -35,6 +38,9 @@ export async function GET() {
       gitCommit: commit,
       // Set by a release package's start script; null when run from the repository.
       version: process.env.VOTER_STARK_VERSION ?? null,
+      // For the thermal guard (null: no sensor, the guard is unavailable).
+      cpuTempC: temp ? Math.round(temp.tempC * 10) / 10 : null,
+      thermalSensor: temp?.sensor ?? null,
     },
     { headers: { "cache-control": "no-store" } },
   );

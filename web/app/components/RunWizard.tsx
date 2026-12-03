@@ -5,7 +5,7 @@ import type { VerdictLine } from "../lib/verdict";
 import { AggregateStep } from "./run/AggregateStep";
 import { BallotsStep } from "./run/BallotsStep";
 import { ReceiptsStep } from "./run/ReceiptsStep";
-import { SetupStep, type AggSettings, type DepthRange } from "./run/SetupStep";
+import { SetupStep, type AggSettings, type DepthRange, type ThermalInfo } from "./run/SetupStep";
 
 export type RunStep = 0 | 1 | 2 | 3;
 const TITLES = ["Set up the election", "Cast ballots", "Build the aggregate proof", "Check receipts and verdict"];
@@ -23,6 +23,7 @@ export type RunWizardProps = {
   setAgg: (a: AggSettings) => void;
   cores: number;
   serverFreeGb?: number;
+  thermal?: ThermalInfo;
   range: DepthRange;
   workers: number;
   setWorkers: (n: number) => void;
@@ -75,7 +76,7 @@ export function RunWizard(p: RunWizardProps) {
         {step === 0 && (
           <SetupStep
             st={st} depth={p.depth} setDepth={p.setDepth} turnout={p.turnout} setTurnout={p.setTurnout} agg={p.agg} setAgg={p.setAgg} range={p.range}
-            workers={p.workers} cores={p.cores} serverFreeGb={p.serverFreeGb} onCreate={p.onCreate} onRunAll={p.onRunAll} busy={busy}
+            workers={p.workers} cores={p.cores} serverFreeGb={p.serverFreeGb} thermal={p.thermal} onCreate={p.onCreate} onRunAll={p.onRunAll} busy={busy}
           />
         )}
         {step === 1 && e && (

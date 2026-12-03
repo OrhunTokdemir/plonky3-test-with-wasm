@@ -2,7 +2,7 @@
 // Supports several sheets of strings and numbers, a bold header row, column widths and frozen
 // header panes; that is all a test report needs.
 
-import { compareRows, type Report } from "./report";
+import { compareRows, cpuProtectionText, type Report } from "./report";
 
 export type Cell = string | number | boolean | null | undefined;
 export type Sheet = { name: string; rows: Cell[][]; widths?: number[]; header?: boolean };
@@ -192,6 +192,8 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
     ["Derive verifier key (ms)", a?.deriveMs],
     ["Verify aggregate (ms)", a?.verifyMs],
     ["Server job total (ms)", a?.totalMs],
+    ["CPU protection", cpuProtectionText(a?.cpu, a?.pauses, a?.pausedMs, a?.cpuSensor) ?? ""],
+    ["Paused for cooling (ms)", a?.pausedMs],
     ["Aggregate proof (bytes)", a?.proofBytes],
     ["Aggregator peak RAM (KiB)", a?.peakRssKb],
     ["Election id", a?.electionId],

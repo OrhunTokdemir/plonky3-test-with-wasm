@@ -4,6 +4,27 @@ export type Stage = "setup" | "ballots" | "aggregation" | "receipts" | "attacks"
 export type LogLevel = "info" | "warn" | "error";
 export type LogLine = { at: number; stage: Stage; level: LogLevel; text: string };
 
+/**
+ * CPU protection of a server aggregation (web/app/api/aggregate/platform.ts, jobs.ts): pause the
+ * aggregator while the CPU is at or above `pauseAtC` (resume at `resumeAtC`), and run it at low
+ * priority. Both off = "High performance".
+ */
+export type CpuSettings = { lowPriority: boolean; thermalGuard: boolean; pauseAtC: number; resumeAtC: number };
+export const DEFAULT_CPU: CpuSettings = { lowPriority: true, thermalGuard: true, pauseAtC: 90, resumeAtC: 75 };
+/** Limits the server accepts (route.ts) and the setup inputs use. */
+export const CPU_LIMITS = { pauseMin: 60, pauseMax: 100, resumeMin: 40, gap: 5 };
+export type CpuProfile = "protected" | "performance" | "custom";
+export function cpuProfile(c: CpuSettings): CpuProfile {
+  if (!c.lowPriority && !c.thermalGuard) return "performance";
+  if (c.lowPriority && c.thermalGuard && c.pauseAtC === DEFAULT_CPU.pauseAtC && c.resumeAtC === DEFAULT_CPU.resumeAtC) return "protected";
+  return "custom";
+}
+/** "pauses above 90 °C · low priority", "High performance (no CPU protection)", … */
+export function cpuSummary(c: CpuSettings): string {
+  const parts = [c.thermalGuard ? `pauses at ${c.pauseAtC} °C` : "", c.lowPriority ? "low priority" : ""].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "High performance (no CPU protection)";
+}
+
 export type ElectionState = {
   depth: number;
   voters: number;
@@ -122,6 +143,14 @@ export type JobState = {
   limitMs?: number | null;
   deadlineAt?: number | null;
   keepAlive?: boolean;
+  /** CPU protection of the job, and what it did (see `CpuSettings`). */
+  cpu?: CpuSettings;
+  cpuTempC?: number | null;
+  cpuSensor?: string | null;
+  /** Set while the thermal guard holds the aggregator paused. */
+  paused?: { since: number; tempC: number } | null;
+  pausedMs?: number;
+  pauses?: number;
 };
 
 export type AggState = JobState & { ballotBoxTally: number[]; loaded?: boolean; result?: AggResult };
@@ -168,6 +197,9 @@ export type ServerInfo = {
   gitCommit: string | null;
   /** Release version (release package only). */
   version?: string | null;
+  /** CPU temperature now and the sensor it comes from (null: no sensor, the thermal guard is unavailable). */
+  cpuTempC?: number | null;
+  thermalSensor?: string | null;
 };
 
 // Aggregate statement layout (see `agg_pv` in src/aggregate.rs): [initial state, final state, count],

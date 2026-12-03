@@ -383,7 +383,31 @@ job by itself in these cases:
   the default;
 - when the Next.js server stops.
 
-The aggregator itself exits if the server process dies.
+The aggregator itself exits if the server process dies. If it was paused for cooling at that
+moment (see below), the next server start stops it.
+
+**CPU protection.** A long aggregation keeps CPU cores at 100% for hours. Setup → Advanced →
+**CPU protection** has two switches. Both are on by default ("Protected"), and **High
+performance** turns both off. They apply to every server job: run, security tests and
+benchmarks.
+- **Pause when the CPU is hot:** the server pauses the aggregator while the CPU is at or above
+  90 °C (two readings in a row, every 2 s) and resumes it at 75 °C. Both temperatures can be
+  changed.
+  - The header line then says "⏸ Paused for cooling" and has a **Resume now** button.
+  - Paused time does not count against the time limit, and heat never cancels a job.
+  - The result and the reports say how often and how long the job paused.
+- **Low priority:** the aggregator runs "below normal" (nice 10), so it yields to programs you
+  use.
+
+Where the temperature comes from:
+- **Linux:** the `x86_pkg_temp` thermal zone, or hwmon `coretemp` / `k10temp`.
+- **Windows:** LibreHardwareMonitor or OpenHardwareMonitor, if one of them runs; otherwise the
+  ACPI thermal zone.
+- **No sensor** (for example a VM): the guard shows "not available" and the job runs
+  unprotected.
+
+For tests, `AGGREGATOR_FAKE_CPU_TEMP_FILE=<file>` makes the server read the temperature in °C
+from that file.
 
 A collapsed technical console at the bottom logs everything, including the server aggregator's
 own output. It opens by itself on errors.

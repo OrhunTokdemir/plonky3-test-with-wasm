@@ -9,7 +9,7 @@ import { fmtMs } from "./format";
 import { DEFAULT_BUDGET_GB } from "./estimates";
 import {
   FIELD_P, NUM_CANDIDATES, emptyBallots, statementParts, type AggResult, type AppState, type AttackRow, type AttackStage,
-  type BenchRow, type ElectionState, type JobState, type LogLevel, type Stage, type SweepRow,
+  type BenchRow, type CpuSettings, type ElectionState, type JobState, type LogLevel, type Stage, type SweepRow, DEFAULT_CPU,
 } from "./types";
 import { CancelledError, HttpError, call, errText, fetchJson, sleep, spawn, step, terminate } from "./workers";
 
@@ -19,8 +19,8 @@ export const MAX_POLL_RETRIES = 10;
 // ---------------------------------------------------------------------------------------------
 // Server jobs this page is watching, so they can be stopped (Stop button, Cancel, page close).
 
-/** "Keep running if I close this page": sent with every new job. */
-export const jobOptions = { keepAlive: false };
+/** Sent with every new job: "keep running if I close this page", and the CPU protection settings. */
+export const jobOptions: { keepAlive: boolean; cpu: CpuSettings } = { keepAlive: false, cpu: { ...DEFAULT_CPU } };
 const activeJobs = new Map<string, JobState>();
 const jobListeners = new Set<() => void>();
 const jobsChanged = () => jobListeners.forEach((f) => f());
@@ -37,12 +37,12 @@ export async function stopJob(jobId: string): Promise<string> {
   return body.ok ? `stop requested (pid ${body.pid ?? "–"}, status ${body.status})` : `HTTP ${status}: ${body.error}`;
 }
 
-/** Extend or remove a job's time limit, or change keep-alive. */
-export async function updateServerJob(jobId: string, change: { extendMinutes?: number; noLimit?: boolean; keepAlive?: boolean }) {
+/** Extend or remove a job's time limit, change keep-alive, or switch its thermal guard (off = resume now). */
+export async function updateServerJob(jobId: string, change: { extendMinutes?: number; noLimit?: boolean; keepAlive?: boolean; thermalGuard?: boolean }) {
   const { status, body } = await fetchJson(`/api/aggregate/${jobId}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(change) });
   if (!body.ok) throw new Error(`HTTP ${status}: ${body.error}`);
   const job = activeJobs.get(jobId);
-  if (job) Object.assign(job, { limitMs: body.limitMs, deadlineAt: body.deadlineAt, keepAlive: body.keepAlive });
+  if (job) Object.assign(job, { limitMs: body.limitMs, deadlineAt: body.deadlineAt, keepAlive: body.keepAlive, cpu: body.cpu, paused: body.paused });
   jobsChanged();
 }
 
@@ -592,7 +592,7 @@ type Batch = ReturnType<typeof batchFromData>;
 
 async function submitJob(S: Session, stage: Stage, body: Record<string, unknown>): Promise<{ ok: true; jobId: string } | { ok: false; status: number; error: string }> {
   const ballots = (body.ballots as { proof: Uint8Array }[]).map((b) => ({ ...b, proof: base64(b.proof) }));
-  const text = JSON.stringify({ ...body, ballots, keepAlive: jobOptions.keepAlive });
+  const text = JSON.stringify({ ...body, ballots, keepAlive: jobOptions.keepAlive, cpu: jobOptions.cpu });
   log(S, stage, `uploading ${(body.ballots as unknown[]).length} ballots (${(text.length / 1024 / 1024).toFixed(1)} MiB) to /api/aggregate`);
   const { status, body: out } = await step("start aggregation job", () => fetchJson("/api/aggregate", { method: "POST", headers: { "content-type": "application/json" }, body: text }));
   if (!out.ok) return { ok: false, status, error: out.error };
@@ -639,6 +639,7 @@ async function pollLoop(S: Session, job: JobState, stage: Stage): Promise<any> {
     Object.assign(job, {
       status: body.status, stage: body.stage, stages: body.stages ?? [], createdAt: body.createdAt, startedAt: body.startedAt, finishedAt: body.finishedAt,
       elapsedMs: body.elapsedMs, error: body.error, pid: body.pid, limitMs: body.limitMs, deadlineAt: body.deadlineAt, keepAlive: body.keepAlive,
+      cpu: body.cpu, cpuTempC: body.cpuTempC, cpuSensor: body.cpuSensor, paused: body.paused ?? null, pausedMs: body.pausedMs, pauses: body.pauses,
     });
     jobsChanged();
     // Stream the aggregator's stderr lines into the console (entries are append-only, capped).
