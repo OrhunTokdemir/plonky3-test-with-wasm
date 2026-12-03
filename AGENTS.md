@@ -252,9 +252,9 @@ cargo xtask build all        # build wasm (web/public/pkg), build native (aggreg
 cargo xtask demo [<depth> [<turnout>]]      # CLI demo incl. groups + merge (default depth 3)
 cargo xtask verify proofs/results/<folder>  # verify-election: independent check
 cargo xtask dev              # next dev (without the AI-agent env variables)
-cargo xtask dist             # release package for this OS in dist/ (+ .sha256)
+cargo xtask dist             # release package for this OS in dist/ (+ .sha256), with the pinned Node.js
 cargo xtask smoke-dist dist/<archive>       # unpack elsewhere, run CLI, verify-election, start script, HTTP checks
-cargo xtask bump <version> / release-check v<version>
+cargo xtask bump <version> / release-check v<version> / bump-node <node version>
 cargo xtask remote ci [--windows] / remote heavy [--os linux|windows|both] / gh-status   # GitHub (gh CLI)
 cargo test --release --test aggregation -- --ignored --test-threads=1   # depths 1 and 4 (slower, more RAM)
 ```
@@ -285,6 +285,13 @@ Always build and test with `--release`; recursion is unusably slow in debug.
 
   Without them the server uses the repository and `target/release/aggregator`. The packaged
   server listens on `127.0.0.1`.
+- The package bundles Node.js in `node/`; the start scripts never use an installed Node.
+  - Version: `.nvmrc`. CI's setup-node reads it too (`node-version-file`).
+  - SHA-256 of the official linux-x64 / win-x64 archives: `xtask/node-sha256.txt`.
+  - `dist` refuses a download with another hash. Change both files only with
+    `cargo xtask bump-node <version>`.
+  - `smoke-dist` checks `/api/info` `node` against the bundled binary and `.nvmrc`. Keep
+    setup-node out of the release smoke jobs.
 - `devtools/panel.mjs`:
   - zero dependencies; it binds to 127.0.0.1;
   - it checks the Host and Origin headers;

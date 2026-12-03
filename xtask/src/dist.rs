@@ -75,6 +75,135 @@ fn sha256_file(p: &Path) -> Result<String, String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+// ---------------------------------------------------------------- bundled Node.js
+
+/// The Node.js build that goes into the package: version from `.nvmrc`, official archive from
+/// nodejs.org, SHA-256 pinned in `xtask/node-sha256.txt` (update both with `cargo xtask bump-node`).
+pub struct NodeDist {
+    pub version: String,
+    /// `node-v24.23.0-linux-x64`
+    pub stem: String,
+    /// `node-v24.23.0-linux-x64.tar.xz`
+    pub file: String,
+}
+
+pub const NODE_HASHES: &str = "xtask/node-sha256.txt";
+
+impl NodeDist {
+    pub fn pinned_version() -> Result<String, String> {
+        let v = io(std::fs::read_to_string(root().join(".nvmrc")), ".nvmrc")?.trim().trim_start_matches('v').to_string();
+        if crate::tasks::is_version(&v) { Ok(v) } else { Err(format!(".nvmrc: `{v}` is not a version")) }
+    }
+
+    pub fn here() -> Result<Self, String> {
+        let version = Self::pinned_version()?;
+        let (platform, ext) = match (os_name(), arch()) {
+            ("linux", a) => (format!("linux-{a}"), "tar.xz"),
+            ("windows", a) => (format!("win-{a}"), "zip"),
+            (o, a) => return Err(format!("no bundled Node.js for {o}-{a}")),
+        };
+        let stem = format!("node-v{version}-{platform}");
+        let file = format!("{stem}.{ext}");
+        Ok(Self { version, stem, file })
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://nodejs.org/dist/v{}/{}", self.version, self.file)
+    }
+
+    /// The pinned SHA-256 of this archive.
+    fn pinned_sha256(&self) -> Result<String, String> {
+        let text = io(std::fs::read_to_string(root().join(NODE_HASHES)), NODE_HASHES)?;
+        text.lines()
+            .find_map(|l| l.split_once("  ").filter(|(_, f)| f.trim() == self.file).map(|(h, _)| h.trim().to_string()))
+            .ok_or_else(|| format!("{NODE_HASHES} has no hash for {} (.nvmrc and {NODE_HASHES} disagree: run `cargo xtask bump-node {}`)", self.file, self.version))
+    }
+
+    fn cache() -> PathBuf {
+        root().join("dist/.cache")
+    }
+
+    /// Where `node` and `LICENSE` are unpacked: `dist/.cache/<stem>/`.
+    pub fn unpacked(&self) -> PathBuf {
+        Self::cache().join(&self.stem)
+    }
+}
+
+/// Downloads the pinned Node.js (once; kept in `dist/.cache/`), checks its SHA-256 and unpacks
+/// `node` and `LICENSE`.
+pub fn fetch_node(_: &Values) -> Result<Outcome, String> {
+    let n = NodeDist::here()?;
+    let want = n.pinned_sha256()?;
+    let cache = NodeDist::cache();
+    io(std::fs::create_dir_all(&cache), cache.display())?;
+    let archive = cache.join(&n.file);
+    if archive.exists() {
+        println!("cached: dist/.cache/{}", n.file);
+    } else {
+        println!("$ curl -fsSL -o dist/.cache/{} {}", n.file, n.url());
+        let part = cache.join(format!("{}.part", n.file));
+        let s = io(Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&part).arg(n.url()).status(), "curl")?;
+        if !s.success() {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("downloading {} failed", n.url()));
+        }
+        io(std::fs::rename(&part, &archive), archive.display())?;
+    }
+    let got = sha256_file(&archive)?;
+    if got != want {
+        let _ = std::fs::remove_file(&archive);
+        return Err(format!("SHA-256 mismatch for {}: got {got}, {NODE_HASHES} pins {want} (the download was deleted)", n.file));
+    }
+    println!("ok: SHA-256 of {} matches {NODE_HASHES}", n.file);
+
+    let out = n.unpacked();
+    let _ = std::fs::remove_dir_all(&out);
+    let tmp = cache.join(format!("{}.unpack", n.stem));
+    let _ = std::fs::remove_dir_all(&tmp);
+    io(std::fs::create_dir_all(&tmp), tmp.display())?;
+    let binary = if cfg!(windows) { format!("{}/node.exe", n.stem) } else { format!("{}/bin/node", n.stem) };
+    let license = format!("{}/LICENSE", n.stem);
+    let flag = if n.file.ends_with(".tar.xz") { "-xJf" } else { "-xf" };
+    println!("$ tar {flag} dist/.cache/{} {binary} {license}", n.file);
+    let s = io(Command::new("tar").arg(flag).arg(&archive).arg(&binary).arg(&license).current_dir(&tmp).status(), "tar")?;
+    if !s.success() {
+        return Err(format!("unpacking {} failed", n.file));
+    }
+    io(std::fs::create_dir_all(&out), out.display())?;
+    io(std::fs::rename(tmp.join(&binary), out.join(exe("node"))), "node binary")?;
+    io(std::fs::rename(tmp.join(&license), out.join("LICENSE")), "LICENSE")?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let v = io(Command::new(out.join(exe("node"))).arg("--version").output(), "node --version")?;
+    let v = String::from_utf8_lossy(&v.stdout).trim().to_string();
+    if v != format!("v{}", n.version) {
+        return Err(format!("the unpacked node reports {v}, expected v{}", n.version));
+    }
+    println!("ok: Node.js {v} ready in dist/.cache/{}/", n.stem);
+    Ok(Outcome::Done)
+}
+
+/// `cargo xtask bump-node <version>`: pins a Node.js release (`.nvmrc` + the two SHA-256 lines).
+pub fn bump_node(v: &Values) -> Result<Outcome, String> {
+    let version = v["version"].trim_start_matches('v');
+    let url = format!("https://nodejs.org/dist/v{version}/SHASUMS256.txt");
+    println!("$ curl -fsSL {url}");
+    let out = io(Command::new("curl").args(["-fsSL", "--retry", "3", &url]).output(), "curl")?;
+    if !out.status.success() {
+        return Err(format!("could not fetch {url} (is v{version} a Node.js release?)"));
+    }
+    let sums = String::from_utf8_lossy(&out.stdout);
+    let wanted = [format!("node-v{version}-linux-x64.tar.xz"), format!("node-v{version}-win-x64.zip")];
+    let lines: Vec<&str> = wanted
+        .iter()
+        .map(|f| sums.lines().find(|l| l.split_once("  ").is_some_and(|(h, n)| n == f && h.len() == 64)).ok_or_else(|| format!("{f} is not in SHASUMS256.txt")))
+        .collect::<Result<_, _>>()?;
+    io(std::fs::write(root().join(NODE_HASHES), lines.join("\n") + "\n"), NODE_HASHES)?;
+    io(std::fs::write(root().join(".nvmrc"), format!("{version}\n")), ".nvmrc")?;
+    println!("wrote .nvmrc ({version}) and {NODE_HASHES}:\n{}", lines.join("\n"));
+    println!("CI and the release packages use this Node.js from now on; run `cargo xtask dist` to try it.");
+    Ok(Outcome::Done)
+}
+
 fn start_sh(version: &str) -> String {
     format!(
         r#"#!/bin/sh
@@ -82,12 +211,6 @@ fn start_sh(version: &str) -> String {
 # machine only: the server starts heavy native jobs on request). Stop it with Ctrl+C.
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
-if ! command -v node >/dev/null 2>&1; then
-  echo "Node.js 20.9 or newer is required: https://nodejs.org" >&2; exit 1
-fi
-if ! node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>20||(a===20&&b>=9)?0:1)'; then
-  echo "Node.js 20.9 or newer is required (found $(node -v))" >&2; exit 1
-fi
 export VOTER_STARK_HOME="$HERE"
 export AGGREGATOR_BIN="$HERE/bin/aggregator"
 export VOTER_STARK_VERSION="{version}"
@@ -96,7 +219,8 @@ export PORT="${{PORT:-3000}}"
 export NODE_ENV=production
 echo "voter-stark {version}: open http://127.0.0.1:$PORT  (results are saved in $HERE/proofs)"
 cd "$HERE/web"
-exec node server.js
+# Node.js is included (node/): no installed Node is needed or used.
+exec "$HERE/node/node" server.js
 "#
     )
 }
@@ -109,8 +233,6 @@ rem this machine only: the server starts heavy native jobs on request). Stop it 
 setlocal
 set "HERE=%~dp0"
 set "HERE=%HERE:~0,-1%"
-where node >nul 2>nul || (echo Node.js 20.9 or newer is required: https://nodejs.org & exit /b 1)
-node -e "const [a,b]=process.versions.node.split('.').map(Number);process.exit(a>20||(a===20&&b>=9)?0:1)" || (echo Node.js 20.9 or newer is required & exit /b 1)
 set "VOTER_STARK_HOME=%HERE%"
 set "AGGREGATOR_BIN=%HERE%\bin\aggregator.exe"
 set "VOTER_STARK_VERSION={version}"
@@ -119,13 +241,14 @@ if not defined PORT set "PORT=3000"
 set "NODE_ENV=production"
 echo voter-stark {version}: open http://127.0.0.1:%PORT%  (results are saved in %HERE%\proofs)
 cd /d "%HERE%\web"
-node server.js
+rem Node.js is included (node\): no installed Node is needed or used.
+"%HERE%\node\node.exe" server.js
 "#
     );
     s.replace('\n', "\r\n")
 }
 
-fn readme(version: &str) -> String {
+fn readme(version: &str, node: &str) -> String {
     let (start, x) = if cfg!(windows) { ("start.cmd", ".exe") } else { ("./start.sh", "") };
     let s = format!(
         "voter-stark {version} ({os}-{arch})
@@ -135,7 +258,7 @@ A research proof of concept for private, post-quantum voter eligibility (Plonky3
 ML-DSA-65). NOT audited and NOT for real elections.
 
 Requirements
-  - Node.js 20.9 or newer (https://nodejs.org), for the web test bench.
+  - Nothing to install: Node.js {node} is included in node/ (its licence: node/LICENSE).
   - RAM: small elections need ~2-3 GB; aggregating 32-ballot groups needs ~8 GB per group.
 
 Web test bench
@@ -173,6 +296,14 @@ pub fn assemble(_: &Values) -> Result<Outcome, String> {
     }
     let bin = pkg.join("bin");
     io(std::fs::create_dir_all(&bin), bin.display())?;
+    // Node.js, fetched and verified by the previous step.
+    let node = NodeDist::here()?;
+    let node_dir = pkg.join("node");
+    io(std::fs::create_dir_all(&node_dir), node_dir.display())?;
+    for f in [exe("node"), "LICENSE".to_string()] {
+        let src = node.unpacked().join(&f);
+        io(std::fs::copy(&src, node_dir.join(&f)), format!("{} (run the Node.js step first)", src.display()))?;
+    }
     for (from, to) in [("aggregator", "aggregator"), ("verify-election", "verify-election"), ("voter_stark", "voter-stark")] {
         let src = r.join("target/release").join(exe(from));
         io(std::fs::copy(&src, bin.join(exe(to))), src.display())?;
@@ -199,8 +330,8 @@ pub fn assemble(_: &Values) -> Result<Outcome, String> {
             io(std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)), "start.sh")?;
         }
     }
-    io(std::fs::write(pkg.join("README.txt"), readme(&version)), "README.txt")?;
-    println!("assembled dist/{name}/ ({files} web files + 3 programs)");
+    io(std::fs::write(pkg.join("README.txt"), readme(&version, &node.version)), "README.txt")?;
+    println!("assembled dist/{name}/ ({files} web files + 3 programs + Node.js {})", node.version);
 
     let archive = format!("{name}.{}", archive_ext());
     let out = dist.join(&archive);
@@ -349,6 +480,18 @@ pub fn smoke(v: &Values) -> Result<Outcome, String> {
                 return Err(format!("/api/info: expected version {version} and a built aggregator, got {code} {body}"));
             }
             println!("ok: GET /api/info → version {version}, aggregator binary found");
+            // The server must run on the bundled Node, not on one installed on this machine.
+            let out = io(Command::new(pkg.join("node").join(exe("node"))).arg("--version").output(), "node/node --version")?;
+            let bundled = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if bundled.is_empty() || info["node"] != bundled.as_str() {
+                return Err(format!("/api/info: the server runs on Node {} instead of the bundled {bundled}", info["node"]));
+            }
+            println!("ok: the server runs on the bundled Node.js {bundled}");
+            if let Ok(pinned) = NodeDist::pinned_version()
+                && bundled != format!("v{pinned}")
+            {
+                return Err(format!("the package has Node {bundled}, .nvmrc pins {pinned}"));
+            }
             for p in ["/worker.js", "/pkg/voter_stark_wasm_bg.wasm"] {
                 let (c, _) = http_get(port, p)?;
                 if c != 200 {

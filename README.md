@@ -169,14 +169,15 @@ receipt roots: `acc' = compress(acc, group_root)`, starting from zero. Inside a 
 
 **Ready-made package.** Every release on the GitHub Releases page has a package for Linux and
 for Windows (x64). Unpack it and run `./start.sh` (Windows: `start.cmd`), then open
-http://127.0.0.1:3000. It needs only Node.js 20.9 or newer. `README.txt` in the package lists the
-command-line programs.
+http://127.0.0.1:3000. Nothing else needs to be installed: the package brings its own Node.js.
+`README.txt` in the package lists the command-line programs.
 
 **From source.** You need:
 - [rustup](https://rustup.rs). `rust-toolchain.toml` pins the compiler (1.100, with the wasm32
   target), and rustup installs it on the first `cargo` call.
 - [wasm-pack](https://github.com/wasm-bindgen/wasm-pack).
-- Node.js 20.9 or newer.
+- Node.js 20.9 or newer. `.nvmrc` names the version CI and the release packages use
+  (24.23.0 now).
 - Optional: [Foundry](https://getfoundry.sh), only for `chain/`.
 
 ```bash
@@ -209,7 +210,7 @@ the commands without running anything.
 | `smoke` | A CLI election at depth 1, then `verify-election` on what it saved |
 | `ci` / `all` | What GitHub CI runs on a push / that plus `test heavy` |
 | `demo [<depth>] [<turnout>]`, `verify <result folder>`, `dev` | CLI election, independent check of a result, web dev server |
-| `bump <version>`, `release-check <tag>`, `dist`, `smoke-dist <archive>` | Release tasks, see [Releases](#releases) |
+| `bump <version>`, `release-check <tag>`, `dist`, `smoke-dist <archive>`, `bump-node <version>` | Release tasks, see [Releases](#releases) |
 | `remote ci [--windows]`, `remote heavy [--os linux\|windows\|both]`, `gh-status` | Start a GitHub workflow and watch it, or list recent runs (GitHub CLI `gh`) |
 
 **Before you push** changes to `src/`, `tests/` or the circuits, run `cargo xtask test heavy`
@@ -270,9 +271,26 @@ The tag starts `release.yml`:
 
 A tag with a `-` (for example `v0.2.0-rc.1`) becomes a prerelease.
 
-Package layout: `start.sh` / `start.cmd`, `README.txt`, `bin/` (`aggregator`,
-`verify-election`, `voter-stark`), and `web/` (the Next.js standalone server with the wasm
-package). Results go to `proofs/` inside the package. The start script sets:
+Package layout:
+- `start.sh` / `start.cmd` and `README.txt`;
+- `bin/`: `aggregator`, `verify-election`, `voter-stark`;
+- `node/`: Node.js and its licence;
+- `web/`: the Next.js standalone server with the wasm package.
+
+Results go to `proofs/` inside the package.
+
+**Node.js in the package.** The start script runs `node/node server.js`, so no installed Node
+is needed or used.
+- The version is pinned in `.nvmrc`, and the SHA-256 of the official Linux and Windows archives
+  in `xtask/node-sha256.txt`. `dist` downloads the archive from nodejs.org once (kept in
+  `dist/.cache/`) and refuses it if the hash differs.
+- `smoke-dist` checks that the server really runs on the bundled Node. The release smoke jobs
+  have no Node installed by setup-node.
+- To move to another release: `cargo xtask bump-node <version>`, then commit `.nvmrc` and
+  `xtask/node-sha256.txt`.
+- Node.js adds about 45 MB to an archive: about 65 MB on Linux.
+
+The start script sets:
 - `VOTER_STARK_HOME`, the package root;
 - `AGGREGATOR_BIN`;
 - `VOTER_STARK_VERSION`, shown in the server line and in reports;

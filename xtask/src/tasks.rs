@@ -384,20 +384,55 @@ static TASKS: &[Task] = &[
         },
     },
     Task {
+        id: "bump-node",
+        tab: "Release",
+        title: "Pin the Node.js version bundled in the packages",
+        what: "Fetches SHASUMS256.txt of that Node.js release from nodejs.org and writes the SHA-256 of the Linux and Windows x64 archives to xtask/node-sha256.txt and the version to .nvmrc. dist bundles exactly that build (and refuses any download with another hash); CI's setup-node reads .nvmrc too. Commit both files.",
+        estimate: "~2 s",
+        long_running: false,
+        args: &[Arg { name: "version", kind: ArgKind::Version, optional: false, default: None, flag: None, help: "a Node.js release, e.g. 24.23.0" }],
+        steps: |v| {
+            vec![Step::Builtin {
+                label: "pin Node.js",
+                shows: vec![
+                    format!("curl -fsSL https://nodejs.org/dist/v{}/SHASUMS256.txt", v["version"]),
+                    format!("write the node-v{0}-linux-x64.tar.xz and node-v{0}-win-x64.zip lines to {1}", v["version"], crate::dist::NODE_HASHES),
+                    format!("write {} to .nvmrc", v["version"]),
+                ],
+                f: crate::dist::bump_node,
+            }]
+        },
+    },
+    Task {
         id: "dist",
         tab: "Release",
         title: "Build the release package for this OS",
-        what: "Builds the wasm package, the native programs and the web app (Next standalone server), then assembles dist/voter-stark-<version>-<os>-x64/ (start script, README.txt, bin/, web/) and archives it (.tar.gz on Linux, .zip on Windows) with a .sha256 file. The release workflow runs this on Linux and Windows. Stop a running dev server first.",
+        what: "Builds the wasm package, the native programs and the web app (Next standalone server), fetches the pinned Node.js (.nvmrc, SHA-256 checked against xtask/node-sha256.txt), then assembles dist/voter-stark-<version>-<os>-x64/ (start script, README.txt, bin/, node/, web/) and archives it (.tar.gz on Linux, .zip on Windows) with a .sha256 file. The release workflow runs this on Linux and Windows. Stop a running dev server first.",
         estimate: "~3–6 min",
         long_running: false,
         args: NONE,
         steps: |v| {
             let mut s: Vec<Step> = ["build wasm", "build native", "build web"].iter().flat_map(|id| steps_of(id, v)).collect();
+            let node = crate::dist::NodeDist::here();
+            let (url, file, stem) = match &node {
+                Ok(n) => (n.url(), n.file.clone(), n.stem.clone()),
+                Err(e) => (format!("({e})"), "<node archive>".into(), "<node>".into()),
+            };
+            s.push(Step::Builtin {
+                label: "fetch and verify Node.js (pinned in .nvmrc)",
+                shows: vec![
+                    format!("curl -fsSL -o dist/.cache/{file} {url}   (skipped when already in dist/.cache/)"),
+                    format!("check its SHA-256 against {}", crate::dist::NODE_HASHES),
+                    format!("tar -x{}f dist/.cache/{file} {stem}/{} {stem}/LICENSE", if cfg!(windows) { "" } else { "J" }, if cfg!(windows) { "node.exe" } else { "bin/node" }),
+                ],
+                f: crate::dist::fetch_node,
+            });
             s.push(Step::Builtin {
                 label: "assemble and archive the package",
                 shows: vec![
                     "copy target/release/{aggregator, verify-election, voter_stark → voter-stark} → dist/<name>/bin/".into(),
                     "copy web/.next/standalone, web/.next/static, web/public → dist/<name>/web/".into(),
+                    "copy dist/.cache/<node>/{node, LICENSE} → dist/<name>/node/".into(),
                     "write start.sh (Linux) or start.cmd (Windows) and README.txt".into(),
                     "tar -czf <name>.tar.gz <name>   (Windows: tar -a -c -f <name>.zip <name>; in dist/)".into(),
                     "write <archive>.sha256".into(),

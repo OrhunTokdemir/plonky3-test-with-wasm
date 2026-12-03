@@ -58,7 +58,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
       - name: cargo xtask test fast
         run: cargo xtask test fast
       - name: cargo xtask smoke
@@ -85,7 +85,7 @@ jobs:
           tool: wasm-pack@0.15.0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: cargo xtask test web
