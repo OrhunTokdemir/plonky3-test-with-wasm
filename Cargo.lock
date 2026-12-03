@@ -1541,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "voter_stark"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "getrandom 0.3.4",
  "ml-dsa",
