@@ -203,11 +203,12 @@ the commands without running anything.
 | Task | What it runs |
 |---|---|
 | `build wasm` / `build native` / `build web` / `build all` | wasm-pack into `web/public/pkg`; `aggregator`, `verify-election` and the CLI in release mode; `next build` |
-| `test fast` | Ballot, depth, package and unit tests; the library without `aggregation`; the wasm build, with a check that no recursion crate reached it. About 3 min. |
+| `test fast` | Ballot, depth, package and unit tests; the library without `aggregation`; the wasm build, with a check that no recursion crate reached it; the licence check. About 3 min. |
 | `test heavy` | `tests/aggregation.rs` and `tests/groups.rs` (recursive aggregation, about 10 min, about 2.5 GB RAM) |
 | `test web` | npm packages, wasm package, `tsc --noEmit`, `next build` |
 | `test chain` | Foundry contract tests (skipped when forge is missing) and the uploader's tests |
 | `smoke` | A CLI election at depth 1, then `verify-election` on what it saved |
+| `licenses` | Every shipped dependency (Rust crates of the programs and the wasm, production npm packages, code Next vendors into the build) must have a permissive licence; GPL, LGPL, MPL or none fails |
 | `ci` / `all` | What GitHub CI runs on a push / that plus `test heavy` |
 | `demo [<depth>] [<turnout>]`, `verify <result folder>`, `dev` | CLI election, independent check of a result, web dev server |
 | `bump <version>`, `release-check <tag>`, `dist`, `smoke-dist <archive>`, `bump-node <version>` | Release tasks, see [Releases](#releases) |
@@ -275,9 +276,25 @@ Package layout:
 - `start.sh` / `start.cmd` and `README.txt`;
 - `bin/`: `aggregator`, `verify-election`, `voter-stark`;
 - `node/`: Node.js and its licence;
+- `LICENSE.txt` (this project, MIT) and `THIRD_PARTY_LICENSES.txt`: every third-party
+  component in the package, with its licence and licence text;
 - `web/`: the Next.js standalone server with the wasm package.
 
 Results go to `proofs/` inside the package.
+
+**Licences.** The project is MIT. Everything a package ships is under permissive licences that
+ask only for attribution:
+- the Rust crates of the programs and the wasm;
+- the npm packages of the web server;
+- the code Next bundles into the build;
+- Node.js.
+
+`cargo xtask licenses` checks this against an allow-list (part of `test fast`, `test web` and
+`dist`). `dist` writes `THIRD_PARTY_LICENSES.txt` from the same data.
+- Packages published without licence files take them from their project:
+  - Plonky3's `p3-*` crates from `xtask/licenses/plonky3/`;
+  - git dependencies from their repository root.
+- `chain/` is not in the package. Two of its dependencies are MPL-2.0.
 
 **Node.js in the package.** The start script runs `node/node server.js`, so no installed Node
 is needed or used.
@@ -288,7 +305,9 @@ is needed or used.
   have no Node installed by setup-node.
 - To move to another release: `cargo xtask bump-node <version>`, then commit `.nvmrc` and
   `xtask/node-sha256.txt`.
-- Node.js adds about 45 MB to an archive: about 65 MB on Linux.
+- Node.js adds about 45 MB to an archive: about 57 MB on Linux. Next's optional `sharp` (image
+  optimization, with an LGPL libvips binary) is left out: the app has no `next/image` and sets
+  `images.unoptimized`; `smoke-dist` checks it is absent.
 
 The start script sets:
 - `VOTER_STARK_HOME`, the package root;

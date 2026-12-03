@@ -13,6 +13,7 @@
 //! executes. Workflows call these tasks instead of repeating commands in YAML.
 
 mod dist;
+mod licenses;
 mod runner;
 mod tasks;
 

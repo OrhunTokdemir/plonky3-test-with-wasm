@@ -292,6 +292,18 @@ Always build and test with `--release`; recursion is unusably slow in debug.
     `cargo xtask bump-node <version>`.
   - `smoke-dist` checks `/api/info` `node` against the bundled binary and `.nvmrc`. Keep
     setup-node out of the release smoke jobs.
+- The package leaves out `web/node_modules/sharp` and `@img` (`LEFT_OUT` in `xtask/src/dist.rs`;
+  LGPL libvips, never loaded because `images.unoptimized` is set). If you add `next/image`,
+  revisit this and its licence.
+- **Licences of shipped dependencies** (`xtask/src/licenses.rs`): `cargo xtask licenses` must
+  stay green. It runs in `test fast`, `test web` and `dist`.
+  - Before adding a dependency to `src/`, `wasm/` or `web/` (production), check its licence
+    against `ALLOWED`.
+  - Never extend `ALLOWED` with a copyleft licence (GPL, LGPL, AGPL, MPL) to make it pass;
+    remove the dependency instead, as with sharp.
+  - `dist` writes `LICENSE.txt` (the root `License` file) and `THIRD_PARTY_LICENSES.txt`.
+  - A package published without licence files needs an entry in `FALLBACK`, with its files
+    under `xtask/licenses/<project>/`.
 - `devtools/panel.mjs`:
   - zero dependencies; it binds to 127.0.0.1;
   - it checks the Host and Origin headers;

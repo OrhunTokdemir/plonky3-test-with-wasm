@@ -134,6 +134,18 @@ fn npm_install() -> Vec<Step> {
     }
 }
 
+fn licenses_step() -> Step {
+    Step::Builtin {
+        label: "licences of shipped dependencies",
+        shows: vec![
+            "cargo metadata --filter-platform <host> (Cargo.toml) and --filter-platform wasm32-unknown-unknown (wasm/Cargo.toml)".into(),
+            "read web/package-lock.json (production packages) and web/node_modules/next/dist/compiled/*/LICENSE".into(),
+            "fail unless every licence is in the allow-list of xtask/src/licenses.rs".into(),
+        ],
+        f: crate::licenses::check,
+    }
+}
+
 fn steps_of(id: &str, v: &Values) -> Vec<Step> {
     let t = all().iter().find(|t| t.id == id).expect("known task");
     (t.steps)(v)
@@ -192,7 +204,7 @@ static TASKS: &[Task] = &[
         id: "test fast",
         tab: "Test",
         title: "Fast tests (what CI runs on every push)",
-        what: "Ballot tests (negative), runtime-depth tests, voter-side package tests and the library unit tests (including in-circuit Poseidon2 = native), then the library without the aggregation feature (what wasm uses), then the wasm build and a check that no recursion crate reached wasm (AGENTS.md rule).",
+        what: "Ballot tests (negative), runtime-depth tests, voter-side package tests and the library unit tests (including in-circuit Poseidon2 = native), then the library without the aggregation feature (what wasm uses), then the wasm build and a check that no recursion crate reached wasm (AGENTS.md rule), then the licence check of shipped dependencies.",
         estimate: "~2–4 min",
         long_running: false,
         args: NONE,
@@ -206,6 +218,9 @@ static TASKS: &[Task] = &[
                     shows: vec!["cargo tree --target wasm32-unknown-unknown   (in wasm/; must not list p3-recursion, p3-circuit, p3-batch-stark)".into()],
                     f: runner::wasm_guard,
                 },
+                licenses_step(),
+                // xtask's own unit tests (SPDX expression evaluation of the licence check).
+                run(".", "cargo", &["test", "--quiet", "--manifest-path", "xtask/Cargo.toml"]),
             ]
         },
     },
@@ -228,7 +243,7 @@ static TASKS: &[Task] = &[
         id: "test web",
         tab: "Test",
         title: "Web app: wasm build, type check, production build",
-        what: "npm packages (npm ci on CI), the wasm package, `next typegen` + `tsc --noEmit` over the whole app and `next build`.",
+        what: "npm packages (npm ci on CI), the wasm package, `next typegen` + `tsc --noEmit` over the whole app, `next build`, then the licence check (now including the code Next vendors into the build).",
         estimate: "~2–3 min",
         long_running: false,
         args: NONE,
@@ -239,6 +254,8 @@ static TASKS: &[Task] = &[
             s.push(Step::Run(Cmd { agent_env_off: true, ..cmd("web", "npx", &["next", "typegen"]) }));
             s.push(Step::Run(Cmd { agent_env_off: true, ..cmd("web", "npx", &["tsc", "--noEmit", "-p", "."]) }));
             s.push(npm(&["run", "build"]));
+            // Now the standalone output exists, so the code Next vendors into it is checked too.
+            s.push(licenses_step());
             s
         },
     },
@@ -281,6 +298,16 @@ static TASKS: &[Task] = &[
                 },
             ]
         },
+    },
+    Task {
+        id: "licenses",
+        tab: "Test",
+        title: "Licence check of everything the packages ship",
+        what: "Every Rust crate compiled into the native programs and into the wasm (cargo metadata, normal dependencies), every production npm package of the web app (web/package-lock.json, without the unused sharp) and the code Next bundles inside itself must have a permissive licence (MIT, Apache-2.0, BSD, ISC, Zlib, CC0, Unicode, ...). GPL, LGPL, MPL or a missing licence fails. Part of test fast; dist also writes THIRD_PARTY_LICENSES.txt from the same data.",
+        estimate: "~2 s",
+        long_running: false,
+        args: NONE,
+        steps: |_| vec![licenses_step()],
     },
     Task {
         id: "ci",
@@ -413,6 +440,8 @@ static TASKS: &[Task] = &[
         args: NONE,
         steps: |v| {
             let mut s: Vec<Step> = ["build wasm", "build native", "build web"].iter().flat_map(|id| steps_of(id, v)).collect();
+            // A package must not ship a dependency with a licence outside the allow-list.
+            s.push(licenses_step());
             let node = crate::dist::NodeDist::here();
             let (url, file, stem) = match &node {
                 Ok(n) => (n.url(), n.file.clone(), n.stem.clone()),
@@ -431,7 +460,7 @@ static TASKS: &[Task] = &[
                 label: "assemble and archive the package",
                 shows: vec![
                     "copy target/release/{aggregator, verify-election, voter_stark → voter-stark} → dist/<name>/bin/".into(),
-                    "copy web/.next/standalone, web/.next/static, web/public → dist/<name>/web/".into(),
+                    "copy web/.next/standalone (without node_modules/sharp and node_modules/@img: unused, LGPL libvips), web/.next/static, web/public → dist/<name>/web/".into(),
                     "copy dist/.cache/<node>/{node, LICENSE} → dist/<name>/node/".into(),
                     "write start.sh (Linux) or start.cmd (Windows) and README.txt".into(),
                     "tar -czf <name>.tar.gz <name>   (Windows: tar -a -c -f <name>.zip <name>; in dist/)".into(),

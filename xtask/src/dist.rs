@@ -44,15 +44,28 @@ fn io<T>(r: std::io::Result<T>, what: impl std::fmt::Display) -> Result<T, Strin
     r.map_err(|e| format!("{what}: {e}"))
 }
 
+/// Next's optional image-optimization dependency (sharp + its prebuilt libvips, LGPL-3.0). The app
+/// has no next/image and `images.unoptimized` is set, so it is never loaded; Next's server trace
+/// still lists it, so the package leaves these folders of `web/node_modules` out.
+pub const LEFT_OUT: &[&str] = &["node_modules/sharp", "node_modules/@img"];
+
 /// Copies a folder recursively (symlinks are followed: the copy holds plain files).
 fn copy_dir(from: &Path, to: &Path) -> Result<u64, String> {
+    copy_dir_except(from, to, &[])
+}
+
+/// Like `copy_dir`, without the given subfolders (paths relative to `from`).
+fn copy_dir_except(from: &Path, to: &Path, skip: &[PathBuf]) -> Result<u64, String> {
     io(std::fs::create_dir_all(to), to.display())?;
     let mut n = 0;
     for e in io(std::fs::read_dir(from), from.display())? {
         let e = io(e, from.display())?;
         let (src, dst) = (e.path(), to.join(e.file_name()));
+        if skip.contains(&src) {
+            continue;
+        }
         if io(std::fs::metadata(&src), src.display())?.is_dir() {
-            n += copy_dir(&src, &dst)?;
+            n += copy_dir_except(&src, &dst, skip)?;
         } else {
             io(std::fs::copy(&src, &dst), src.display())?;
             n += 1;
@@ -276,7 +289,11 @@ Integrity
   The release page lists SHA256SUMS and a GitHub build attestation:
     gh attestation verify <archive> --repo <owner>/<repo>
 
-Source, documentation and licence (MIT): see the project's repository.
+Licences
+  This package: MIT (LICENSE.txt). Third-party components and their licence texts:
+  THIRD_PARTY_LICENSES.txt. Node.js: node/LICENSE.
+
+Source and documentation: see the project's repository.
 ",
         os = os_name(),
         arch = arch(),
@@ -313,7 +330,8 @@ pub fn assemble(_: &Values) -> Result<Outcome, String> {
         return Err("web/.next/standalone/server.js is missing: `next build` with output: \"standalone\" first".into());
     }
     let web = pkg.join("web");
-    let mut files = copy_dir(&standalone, &web)?;
+    let skip: Vec<PathBuf> = LEFT_OUT.iter().map(|d| standalone.join(d)).collect();
+    let mut files = copy_dir_except(&standalone, &web, &skip)?;
     files += copy_dir(&r.join("web/.next/static"), &web.join(".next/static"))?;
     files += copy_dir(&r.join("web/public"), &web.join("public"))?;
     if !web.join("public/pkg").is_dir() {
@@ -331,6 +349,8 @@ pub fn assemble(_: &Values) -> Result<Outcome, String> {
         }
     }
     io(std::fs::write(pkg.join("README.txt"), readme(&version, &node.version)), "README.txt")?;
+    let components = crate::licenses::write_package_files(&pkg, &name, &node.version)?;
+    println!("wrote LICENSE.txt and THIRD_PARTY_LICENSES.txt ({components} third-party components)");
     println!("assembled dist/{name}/ ({files} web files + 3 programs + Node.js {})", node.version);
 
     let archive = format!("{name}.{}", archive_ext());
@@ -426,6 +446,18 @@ pub fn smoke(v: &Values) -> Result<Outcome, String> {
         }
         let pkg = tmp.join(&name);
         let bin = pkg.join("bin");
+        for d in LEFT_OUT {
+            if pkg.join("web").join(d).exists() {
+                return Err(format!("web/{d} must not be in the package (unused, LGPL libvips)"));
+            }
+        }
+        println!("ok: no {} in the package", LEFT_OUT.join(" / "));
+        for f in ["LICENSE.txt", "THIRD_PARTY_LICENSES.txt", "node/LICENSE"] {
+            if std::fs::metadata(pkg.join(f)).map(|m| m.len()).unwrap_or(0) < 500 {
+                return Err(format!("{f} is missing or empty in the package"));
+            }
+        }
+        println!("ok: LICENSE.txt, THIRD_PARTY_LICENSES.txt and node/LICENSE are in the package");
 
         // 1. CLI election, then the independent check of what it saved.
         check(&pkg, &bin.join(exe("voter-stark")), &["1"])?;
