@@ -452,7 +452,7 @@ fn run() -> Result<Response, String> {
         .iter()
         .map(|b| {
             proof_store::save(&ballot_dir, &signed, b)
-                .map(|p| p.display().to_string())
+                .map(|p| publish::slash(&p))
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -537,7 +537,7 @@ fn run() -> Result<Response, String> {
         proof_bytes: saved.final_bytes,
         proof_file: saved.final_file.unwrap_or_default(),
         proof_dir: saved.dir,
-        ballot_dir: ballot_dir.display().to_string(),
+        ballot_dir: publish::slash(&ballot_dir),
         ballot_files,
         statement: agg.statement.to_u32s(),
         receipts,

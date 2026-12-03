@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Project tasks: build, test, demo, release packaging, GitHub runs (`cargo xtask help`)"
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"

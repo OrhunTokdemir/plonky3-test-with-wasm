@@ -213,6 +213,7 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
     ["Server RAM (bytes)", r.server?.totalMemBytes],
     ["Server OS", r.server ? `${r.server.os} ${r.server.arch}` : undefined],
     ["Server Node", r.server?.node],
+    ["Release", r.server?.version ?? null],
     ["Git commit", r.server?.gitCommit],
     ...r.errors.map((e, i): Cell[] => [`Error ${i + 1}`, e]),
   ];

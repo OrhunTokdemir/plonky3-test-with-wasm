@@ -25,12 +25,16 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import path from "node:path";
 import { aggSeconds } from "../../lib/estimates";
 
-export const REPO = path.resolve(process.cwd(), "..");
-export const BIN = path.join(REPO, "target", "release", process.platform === "win32" ? "aggregator.exe" : "aggregator");
+/**
+ * Root folder: `proofs/` is written here and the aggregator runs here. The repository (`web/..`)
+ * in development; a release package's `start` script sets `VOTER_STARK_HOME` to the package root.
+ */
+export const REPO = process.env.VOTER_STARK_HOME ? path.resolve(process.env.VOTER_STARK_HOME) : path.resolve(process.cwd(), "..");
+const EXE = process.platform === "win32" ? "aggregator.exe" : "aggregator";
+/** The aggregator binary: `AGGREGATOR_BIN` (release package: `bin/aggregator`), else `target/release/aggregator`. */
+export const BIN = process.env.AGGREGATOR_BIN ? path.resolve(process.env.AGGREGATOR_BIN) : path.join(REPO, "target", "release", EXE);
 const JOB_DIR = path.join(REPO, "proofs", "work", "jobs");
 const CHECKPOINT_DIR = path.join(REPO, "proofs", "work", "checkpoints");
-/** Where job records were written before `proofs/work/` (still read, never written). */
-const LEGACY_JOB_DIR = path.join(REPO, "proofs", "jobs");
 const KEEP_JOBS = 50;
 const LOG_LINES = 200;
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -197,7 +201,7 @@ function ensureSafety() {
   }
 }
 
-/** In-memory job, or a finished one from `proofs/work/jobs/` (or the older `proofs/jobs/`). */
+/** In-memory job, or a finished one from `proofs/work/jobs/`. */
 export async function getJob(id: string): Promise<Job | null> {
   if (!ID_RE.test(id)) return null;
   const job = store.jobs.get(id);
@@ -205,11 +209,7 @@ export async function getJob(id: string): Promise<Job | null> {
   try {
     return JSON.parse(await readFile(path.join(JOB_DIR, `${id}.json`), "utf8")) as Job;
   } catch {
-    try {
-      return JSON.parse(await readFile(path.join(LEGACY_JOB_DIR, `${id}.json`), "utf8")) as Job;
-    } catch {
-      return null;
-    }
+    return null;
   }
 }
 

@@ -1,0 +1,3 @@
+# `cargo xtask <task>`: project tasks (build, test, demo, release, GitHub runs). See xtask/src/main.rs.
+[alias]
+xtask = "run --quiet --manifest-path xtask/Cargo.toml --"

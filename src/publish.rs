@@ -119,10 +119,6 @@ Check a result yourself: `cargo run --release --bin verify-election -- proofs/re
 |---|---|---|
 | `work/jobs/` | Job records (the newest 50 are kept). | Old job ids can no longer be loaded in the web app. |
 | `work/checkpoints/` | Finished groups of a running or failed job, removed after success. | \"Restart, reusing finished groups\" proves those groups again. |
-
-Older layouts (`aggregate-<hex>/`, `aggregate-<hex>.bin`, `ballots/`, `jobs/` directly under
-`proofs/`) are no longer written and can be deleted; `verify-election` still reads old
-`aggregate-<hex>/` folders.
 ";
 
 /// What [`save_result`] wrote (paths as strings, relative to the repository).
@@ -151,7 +147,7 @@ pub fn save_result(
     use crate::aggregate::{AggProof, AggregateStatement, serialize_agg};
 
     write_readme();
-    let show = |p: &Path| p.display().to_string();
+    let show = |p: &Path| slash(p);
     let write = |sub: Option<&str>, name: &str, proof: &AggProof, st: &AggregateStatement| -> std::io::Result<(String, usize)> {
         let folder = sub.map_or_else(|| dir.to_path_buf(), |s| dir.join(s));
         std::fs::create_dir_all(&folder)?;
@@ -220,16 +216,21 @@ pub fn save_result(
     Ok(Saved { dir: show(dir), groups, merges, final_file, final_bytes })
 }
 
+/// A path as text with `/` separators on every OS (the web app and tests match on `proofs/results/`;
+/// on Windows `Path::join` would give `proofs/results\<name>`).
+pub fn slash(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+
 /// `<result folder>/ballots`.
 pub fn ballots_dir(dir: &Path) -> PathBuf {
     dir.join(BALLOTS_SUBDIR)
 }
 
-/// A proof file of a result folder: `<dir>/<sub>/<name>.bin`, or `<dir>/<name>.bin` in the
-/// older flat layout. Returns the path without extension.
-pub fn find_proof(dir: &Path, sub: &str, name: &str) -> PathBuf {
-    let nested = dir.join(sub).join(name);
-    if nested.with_extension("bin").exists() { nested } else { dir.join(name) }
+/// A proof of a result folder, `<dir>/<sub>/<name>`, without extension (`.bin` = proof,
+/// `.json` = statement).
+pub fn proof_path(dir: &Path, sub: &str, name: &str) -> PathBuf {
+    dir.join(sub).join(name)
 }
 
 /// A checkpoint folder from a request: must be a subfolder of [`CHECKPOINTS_DIR`] (it is deleted

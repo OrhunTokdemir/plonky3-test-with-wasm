@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>voter-stark devtools</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #111111; --muted: #555555; --line: #c8c8c8; --soft: #f2f2f2;
+    --ok: #0a6b1f; --bad: #b00020; --warn: #8a5a00; --link: #0645ad; --con-bg: #f7f7f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121212; --fg: #f0f0f0; --muted: #b0b0b0; --line: #444444; --soft: #1e1e1e;
+      --ok: #6fdc8c; --bad: #ff8a9a; --warn: #f2c35b; --link: #8ab4f8; --con-bg: #0b0b0b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, sans-serif; display: flex; flex-direction: column; height: 100vh; }
+  header { padding: 8px 14px; border-bottom: 1px solid var(--line); display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; }
+  .muted { color: var(--muted); }
+  .mono, code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+  nav { display: flex; gap: 2px; padding: 0 14px; border-bottom: 1px solid var(--line); }
+  nav button { border: 1px solid transparent; border-bottom: none; background: none; color: var(--fg); padding: 7px 14px; cursor: pointer; font: inherit; }
+  nav button[aria-selected="true"] { border-color: var(--line); background: var(--soft); font-weight: 600; }
+  main { flex: 1 1 auto; overflow: auto; padding: 10px 14px; min-height: 120px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { font-weight: 600; background: var(--soft); }
+  td.actions { white-space: nowrap; text-align: right; }
+  button.act { font: inherit; padding: 3px 10px; border: 1px solid var(--line); background: var(--soft); color: var(--fg); cursor: pointer; border-radius: 3px; }
+  button.act:disabled { opacity: .45; cursor: not-allowed; }
+  button.link { font: inherit; border: none; background: none; color: var(--link); cursor: pointer; padding: 3px 4px; }
+  tr.details td { background: var(--soft); }
+  .details-body { display: grid; gap: 8px; max-width: 1100px; }
+  .details-body h4 { margin: 4px 0 0; font-size: 13px; }
+  .cmd { display: flex; gap: 8px; align-items: center; }
+  .cmd code { background: var(--bg); border: 1px solid var(--line); padding: 2px 6px; flex: 1; overflow-x: auto; white-space: pre; }
+  .args { display: flex; flex-wrap: wrap; gap: 12px; }
+  .args label { display: flex; gap: 6px; align-items: center; }
+  input, select { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); padding: 2px 6px; }
+  input[type=number] { width: 6em; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  .note { border-left: 3px solid var(--warn); padding: 4px 8px; }
+  section.extra { margin-top: 16px; }
+  footer { border-top: 1px solid var(--line); display: flex; flex-direction: column; height: 38vh; min-height: 140px; }
+  .status { display: flex; gap: 12px; align-items: center; padding: 5px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .status .grow { flex: 1; }
+  pre#console { margin: 0; flex: 1; overflow: auto; padding: 6px 14px; background: var(--con-bg); white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body>
+<header>
+  <h1>voter-stark devtools</h1>
+  <span class="muted" id="version"></span>
+  <span class="muted">Every task is a <code>cargo xtask</code> command. Open <b>▸ Details</b> to see what it does and the exact commands.</span>
+  <button class="act" id="refresh" title="Reload the task list and the folder lists">Refresh</button>
+</header>
+<nav id="tabs" role="tablist"></nav>
+<main id="main"><p class="muted">Loading the task list (cargo xtask list --json; the first time compiles xtask)…</p></main>
+<footer>
+  <div class="status">
+    <span id="status" class="grow">Idle.</span>
+    <button class="act" id="stop" disabled>■ Stop</button>
+    <label class="muted"><input type="checkbox" id="autoscroll" checked> Follow output</label>
+    <button class="act" id="copy">Copy</button>
+    <button class="act" id="clear">Clear</button>
+  </div>
+  <pre id="console"></pre>
+</footer>
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const MAX_CONSOLE_LINES = 5000;
+
+let list = null, choices = { results: [], dist: [], version: null, gh: null };
+let run = null, results = {};
+let tab = localStorage.getItem("devtools.tab") || "Build";
+const open = new Set(JSON.parse(localStorage.getItem("devtools.open") || "[]"));
+const argState = {}; // task id → { name: value }
+const plans = {};    // task id → plan JSON for the current arguments
+
+async function api(method, url, body) {
+  const r = await fetch(url, { method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `${r.status}`);
+  return j;
+}
+
+function fmtMs(ms) {
+  const s = Math.round(ms / 1000);
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+}
+function ago(t) {
+  const m = Math.round((Date.now() - t) / 60000);
+  return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
+}
+function statusWord(s) {
+  return { passed: '<span class="ok">✓ Passed</span>', failed: '<span class="bad">✗ Failed</span>', stopped: '<span class="warn">■ Stopped</span>', running: '<span class="warn">● Running</span>' }[s] || esc(s);
+}
+
+function defaults(t) {
+  const v = {};
+  for (const a of t.args) {
+    if (a.kind === "tag") v[a.name] = choices.version ? `v${choices.version}` : "";
+    else if (a.kind === "version") v[a.name] = choices.version || "";
+    else if (a.kind === "result") v[a.name] = choices.results[0] || "";
+    else if (a.kind === "dist") v[a.name] = choices.dist[0] || "";
+    else if (a.kind === "flag") v[a.name] = false;
+    else v[a.name] = a.default ?? "";
+  }
+  return v;
+}
+function args(t) {
+  if (!argState[t.id]) argState[t.id] = defaults(t);
+  return argState[t.id];
+}
+function argvText(t) {
+  const v = args(t), pos = [], flags = [];
+  for (const a of t.args) {
+    const x = v[a.name];
+    if (x === "" || x === false || x == null) continue;
+    if (a.flag) flags.push(a.kind === "flag" ? `--${a.flag}` : `--${a.flag} ${x}`);
+    else pos.push(x);
+  }
+  return ["cargo xtask", t.id, ...pos, ...flags].join(" ");
+}
+
+function renderTabs() {
+  $("#tabs").innerHTML = list.tabs.map((n) => `<button role="tab" aria-selected="${n === tab}" data-tab="${esc(n)}">${esc(n)}</button>`).join("");
+}
+
+function argInput(t, a) {
+  const v = args(t)[a.name];
+  const id = `arg-${t.id}-${a.name}`.replace(/\W+/g, "-");
+  const attrs = `id="${id}" data-task="${esc(t.id)}" data-arg="${esc(a.name)}"`;
+  let input;
+  const opts = (vals, empty) => (empty ? `<option value="">${esc(empty)}</option>` : "") + vals.map((x) => `<option ${x === v ? "selected" : ""}>${esc(x)}</option>`).join("");
+  switch (a.kind) {
+    case "int": input = `<input type="number" ${attrs} min="${a.min}" max="${a.max}" value="${esc(v)}" placeholder="${a.optional ? "default" : ""}">`; break;
+    case "choice": input = `<select ${attrs}>${opts(a.choices)}</select>`; break;
+    case "result": input = choices.results.length ? `<select ${attrs}>${opts(choices.results)}</select>` : `<span class="warn">no result folders yet: run demo or an aggregation first</span>`; break;
+    case "dist": input = choices.dist.length ? `<select ${attrs}>${opts(choices.dist)}</select>` : `<span class="warn">no archives in dist/ yet: run dist first</span>`; break;
+    case "flag": input = `<input type="checkbox" ${attrs} ${v ? "checked" : ""}>`; break;
+    default: input = `<input type="text" ${attrs} value="${esc(v)}" size="14">`;
+  }
+  return `<label title="${esc(a.help)}">${esc(a.name)}${a.optional ? " (optional)" : ""} ${input} <span class="muted">${esc(a.help)}</span></label>`;
+}
+
+function detailsHtml(t) {
+  const plan = plans[t.id] || t;
+  const steps = plan.steps.map((s, i) => s.commands.map((c) => `<div class="cmd"><span class="muted">${i + 1}.</span><code>${esc(c)}</code><button class="link" data-copy="${esc(c)}">Copy</button></div>`).join("")).join("");
+  const warn = [];
+  if (t.longRunning) warn.push("Runs until you press ■ Stop (Stop ends it and every process it started).");
+  if (t.id === "test heavy") warn.push("Heavy: ~10 min and ~2.5 GB RAM. GitHub runs these only for releases and on request, so run them here before pushing changes to src/ or tests/.");
+  if (t.tab === "GitHub" && choices.gh !== "ready") warn.push(choices.gh === "missing" ? "The GitHub CLI (gh) is not installed: https://cli.github.com" : "The GitHub CLI is not logged in: run `gh auth login` in a terminal.");
+  if (t.id.startsWith("remote")) warn.push("Starts a run on GitHub Actions: counts against the Actions usage.");
+  if (t.id === "bump") warn.push("Edits Cargo.toml, xtask/Cargo.toml, web/package.json and the lock files. Commit them yourself (see the git commands below).");
+  return `<div class="details-body">
+    <div>${esc(t.what)}</div>
+    ${t.args.length ? `<h4>Arguments</h4><div class="args">${t.args.map((a) => argInput(t, a)).join("")}</div>` : ""}
+    <h4>Command line</h4>
+    <div class="cmd"><code>${esc(argvText(t))}</code><button class="link" data-copy="${esc(argvText(t))}">Copy</button></div>
+    <h4>What it runs, in order (from <code>cargo xtask plan</code>)</h4>
+    ${steps}
+    ${warn.map((w) => `<div class="note">${esc(w)}</div>`).join("")}
+  </div>`;
+}
+
+function gitSection() {
+  const v = argState.bump?.version || choices.version || "<version>";
+  const cmds = [
+    "git add Cargo.toml Cargo.lock xtask/Cargo.toml xtask/Cargo.lock web/package.json web/package-lock.json",
+    `git commit -m "Release v${v}"`,
+    `git tag v${v}`,
+    `git push origin master v${v}`,
+  ];
+  return `<section class="extra"><h3>Git: copy and run these yourself (the panel never runs git)</h3>
+    <p class="muted">After <b>bump</b> and a green local test run. Pushing the tag starts the release workflow (all tests on Linux and Windows, packages, GitHub release). A version with "-" (0.2.0-rc.1) becomes a prerelease.</p>
+    ${cmds.map((c) => `<div class="cmd"><code>${esc(c)}</code><button class="link" data-copy="${esc(c)}">Copy</button></div>`).join("")}
+  </section>`;
+}
+
+function render() {
+  if (!list) return;
+  renderTabs();
+  const busy = run?.status === "running";
+  const rows = list.tasks.filter((t) => t.tab === tab).map((t) => {
+    const r = results[t.id];
+    const last = run?.status === "running" && run.id === t.id ? statusWord("running") : r ? `${statusWord(r.status)} <span class="muted">${ago(r.at)}, ${fmtMs(r.ms)}</span>` : '<span class="muted">—</span>';
+    const isOpen = open.has(t.id);
+    return `<tr>
+      <td class="mono">${esc(t.id)}</td><td>${esc(t.title)}</td><td class="muted">${esc(t.estimate)}</td><td>${last}</td>
+      <td class="actions"><button class="act" data-run="${esc(t.id)}" ${busy ? "disabled" : ""}>Run</button>
+      <button class="link" data-toggle="${esc(t.id)}" aria-expanded="${isOpen}">${isOpen ? "▾" : "▸"} Details</button></td>
+    </tr>${isOpen ? `<tr class="details"><td colspan="5">${detailsHtml(t)}</td></tr>` : ""}`;
+  });
+  let extra = "";
+  if (tab === "Release") extra = gitSection();
+  if (tab === "GitHub" && choices.gh && choices.gh !== "ready") extra = `<p class="note">${choices.gh === "missing" ? "Install the GitHub CLI (gh) to use these tasks: https://cli.github.com" : "Log in once with <code>gh auth login</code> in a terminal to use these tasks."}</p>`;
+  $("#main").innerHTML = `<table><thead><tr><th>Task</th><th>What it does</th><th>Takes</th><th>Last result</th><th></th></tr></thead><tbody>${rows.join("")}</tbody></table>${extra}`;
+}
+
+async function refreshPlan(t) {
+  if (!t.args.length) return;
+  try {
+    plans[t.id] = await api("POST", "/api/plan", { id: t.id, args: payload(t) });
+  } catch (e) {
+    plans[t.id] = { steps: [{ commands: [`(${e.message})`] }] };
+  }
+  render();
+}
+function payload(t) {
+  const v = args(t), out = {};
+  for (const a of t.args) {
+    const x = v[a.name];
+    if (x === "" || x === false || x == null) continue;
+    out[a.name] = a.kind === "int" ? Number(x) : a.kind === "flag" ? true : x;
+  }
+  return out;
+}
+
+// ---- console
+const con = $("#console");
+let conLines = 0;
+function addLine(l) {
+  con.append(l.replace(ANSI, "") + "\n");
+  if (++conLines > MAX_CONSOLE_LINES) { con.firstChild && con.removeChild(con.firstChild); conLines--; }
+  if ($("#autoscroll").checked) con.scrollTop = con.scrollHeight;
+}
+let tick = null;
+function renderStatus() {
+  const busy = run?.status === "running";
+  $("#stop").disabled = !busy;
+  clearInterval(tick);
+  const draw = () => {
+    if (!run) { $("#status").textContent = "Idle."; return; }
+    if (busy) $("#status").innerHTML = `${statusWord("running")}: <b class="mono">cargo xtask ${esc(run.argv.join(" "))}</b> · ${fmtMs(Date.now() - run.startedAt)} <span class="muted">· log devtools/logs/${esc(run.log)}</span>`;
+    else $("#status").innerHTML = `Last: <b class="mono">${esc(run.id)}</b> ${statusWord(run.status)} in ${fmtMs(run.endedAt - run.startedAt)} <span class="muted">· log devtools/logs/${esc(run.log)}</span>`;
+  };
+  draw();
+  if (busy) tick = setInterval(draw, 1000);
+}
+
+function connect() {
+  const es = new EventSource("/api/stream");
+  es.addEventListener("hello", (e) => {
+    const d = JSON.parse(e.data);
+    run = d.run; results = d.results || {};
+    con.textContent = ""; conLines = 0;
+    d.lines.forEach(addLine);
+    renderStatus(); render();
+  });
+  es.addEventListener("line", (e) => addLine(JSON.parse(e.data)));
+  es.addEventListener("state", (e) => {
+    const before = run?.status;
+    run = JSON.parse(e.data);
+    if (run.status === "running" && before !== "running") { con.textContent = ""; conLines = 0; }
+    renderStatus(); render();
+    if (run.status !== "running") loadChoices();
+  });
+  es.addEventListener("results", (e) => { results = JSON.parse(e.data); render(); });
+  es.onerror = () => { $("#status").innerHTML = '<span class="bad">✗ Disconnected</span> from the panel server; retrying…'; };
+}
+
+async function loadChoices() {
+  choices = await api("GET", "/api/choices").catch(() => choices);
+  $("#version").textContent = choices.version ? `version ${choices.version}` : "";
+  for (const id of Object.keys(argState)) {
+    // Drop a selected folder/archive that no longer exists.
+    const t = list?.tasks.find((x) => x.id === id);
+    for (const a of t?.args || []) {
+      if (a.kind === "result" && !choices.results.includes(argState[id][a.name])) argState[id][a.name] = choices.results[0] || "";
+      if (a.kind === "dist" && !choices.dist.includes(argState[id][a.name])) argState[id][a.name] = choices.dist[0] || "";
+    }
+  }
+  render();
+}
+
+async function load(refresh) {
+  try {
+    list = await api("GET", `/api/tasks${refresh ? "?refresh" : ""}`);
+    if (!list.tabs.includes(tab)) tab = list.tabs[0];
+    await loadChoices();
+    for (const id of open) { const t = list.tasks.find((x) => x.id === id); if (t) refreshPlan(t); }
+  } catch (e) {
+    $("#main").innerHTML = `<p class="bad">✗ Could not load the task list: ${esc(e.message)}</p><p>Run <code>cargo xtask list --json</code> in a terminal to see why.</p>`;
+  }
+}
+
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.tab) { tab = b.dataset.tab; localStorage.setItem("devtools.tab", tab); render(); }
+  else if (b.dataset.toggle) {
+    const id = b.dataset.toggle;
+    open.has(id) ? open.delete(id) : open.add(id);
+    localStorage.setItem("devtools.open", JSON.stringify([...open]));
+    render();
+    const t = list.tasks.find((x) => x.id === id);
+    if (open.has(id)) refreshPlan(t);
+  } else if (b.dataset.run) {
+    const t = list.tasks.find((x) => x.id === b.dataset.run);
+    if (t.id === "test heavy" && !confirm("Run the heavy tests? About 10 minutes and 2.5 GB RAM.")) return;
+    if (t.id.startsWith("remote") && !confirm("Start a run on GitHub Actions? It counts against the Actions usage.")) return;
+    try { await api("POST", "/api/run", { id: t.id, args: payload(t) }); }
+    catch (err) { addLine(`panel: ${err.message}`); }
+  } else if (b.dataset.copy !== undefined) {
+    await navigator.clipboard.writeText(b.dataset.copy).catch(() => {});
+    const old = b.textContent; b.textContent = "Copied"; setTimeout(() => (b.textContent = old), 900);
+  }
+});
+document.addEventListener("change", (e) => {
+  const el = e.target;
+  if (!el.dataset.task) return;
+  const t = list.tasks.find((x) => x.id === el.dataset.task);
+  args(t)[el.dataset.arg] = el.type === "checkbox" ? el.checked : el.value;
+  refreshPlan(t);
+});
+$("#stop").onclick = () => api("POST", "/api/stop", {}).catch((e) => addLine(`panel: ${e.message}`));
+$("#copy").onclick = () => navigator.clipboard.writeText(con.textContent).catch(() => {});
+$("#clear").onclick = () => { con.textContent = ""; conLines = 0; };
+$("#refresh").onclick = () => load(true);
+
+load(false);
+connect();
+</script>
+</body>
+</html>

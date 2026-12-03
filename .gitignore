@@ -42,3 +42,8 @@ yarn-error.log*
 /chain/out/
 /chain/cache/
 /chain/deployments/
+
+# ---- Tooling (cargo xtask, devtools panel) ----
+/xtask/target/
+/dist/
+/devtools/logs/

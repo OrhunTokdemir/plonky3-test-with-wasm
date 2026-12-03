@@ -166,6 +166,8 @@ export type ServerInfo = {
   node: string;
   aggregatorBuiltAt: string | null;
   gitCommit: string | null;
+  /** Release version (release package only). */
+  version?: string | null;
 };
 
 // Aggregate statement layout (see `agg_pv` in src/aggregate.rs): [initial state, final state, count],

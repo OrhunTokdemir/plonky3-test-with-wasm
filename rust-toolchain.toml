@@ -1,0 +1,6 @@
+# One compiler for local builds and CI (GitHub Actions installs this channel).
+[toolchain]
+channel = "1.100"
+targets = ["wasm32-unknown-unknown"]
+components = ["clippy", "rustfmt"]
+profile = "minimal"

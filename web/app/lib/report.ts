@@ -363,6 +363,7 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
             ["OS", `${r.server.os} (${r.server.arch})`],
             ["Node", r.server.node],
             ["Aggregator built", r.server.aggregatorBuiltAt],
+            ["Release", r.server.version ?? null],
             ["Git commit", r.server.gitCommit],
           ])}`
         : ""

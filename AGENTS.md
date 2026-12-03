@@ -64,6 +64,9 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 | `wasm/` | wasm-bindgen wrapper (`Election`, `prove_ballot`, `verify_receipt`), built **without** `aggregation` | browser |
 | `web/` | Next.js test bench (below), Web Workers, the background aggregation job API | browser + Node server |
 | `chain/` | Stores aggregate proofs on Ethereum (Foundry contracts + `voter-chain` CLI); see `chain/README.md` | Ethereum / anvil |
+| `xtask/` | `cargo xtask`: every build, test, demo, release and GitHub task (the single source for CI and the panel) | developer machine, CI |
+| `devtools/` | Local web panel for the xtask tasks (`node devtools/panel.mjs`) | developer machine |
+| `.github/workflows/` | `ci.yml` (fast), `heavy.yml` (by hand), `release.yml` (tag → Linux/Windows packages) | GitHub Actions |
 
 ### What the web app is for
 
@@ -121,8 +124,8 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 - `src/bin/verify_election.rs`: the `verify-election` CLI (independent check of a saved result,
   time and peak RAM per step; `--registrar-key` pins the official key).
 - `src/publish.rs`: where results are saved (`RESULTS_DIR`, `WORK_DIR`, `CHECKPOINTS_DIR`),
-  `result_dir`, `save_result` (aggregator and CLI), `find_proof` (new nested and old flat layout,
-  for `verify-election`), `checkpoint_dir` (confines checkpoints to `proofs/work/checkpoints/`),
+  `result_dir`, `save_result` (aggregator and CLI), `proof_path` (for `verify-election`),
+  `checkpoint_dir` (confines checkpoints to `proofs/work/checkpoints/`),
   `proofs/README.md`.
 - `src/receipts.rs`: receipt tree (`Receipts::padded` for groups with empty slots),
   `receipt_commitment(group_roots)`, `verify_receipt_in(…, group, group_roots, commitment)`,
@@ -233,24 +236,62 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 
 ## Commands
 
+Everything goes through `cargo xtask` (`xtask/`, alias in `.cargo/config.toml`):
+- `cargo xtask help` lists the tasks;
+- `cargo xtask plan <task> [args]` prints a task's commands without running them;
+- `node devtools/panel.mjs` is the same set of tasks as a local web page.
+
 ```bash
-cargo test --release --test negative       # fast (~3 s)
-cargo test --release --test depth          # fast
-cargo test --release --test package        # fast (voter-side root check)
-cargo test --release --test aggregation    # slow (~3 min, ~2.3 GB RAM)
+cargo xtask test fast        # negative, depth, package, unit tests; no-default-features; wasm build + no p3-recursion in wasm (~3 min)
+cargo xtask test heavy       # aggregation + groups tests (~10 min, ~2.5 GB RAM): run before pushing src/ or tests/ changes
+cargo xtask test web         # npm ci/install, wasm-pack, tsc --noEmit, next build
+cargo xtask test chain       # forge test + chain cargo test (Ethereum proof storage)
+cargo xtask smoke            # CLI election at depth 1 + verify-election on its result
+cargo xtask ci               # fast + web + chain + smoke (= GitHub CI);  cargo xtask all = ci + heavy
+cargo xtask build all        # build wasm (web/public/pkg), build native (aggregator, verify-election, CLI), build web
+cargo xtask demo [<depth> [<turnout>]]      # CLI demo incl. groups + merge (default depth 3)
+cargo xtask verify proofs/results/<folder>  # verify-election: independent check
+cargo xtask dev              # next dev (without the AI-agent env variables)
+cargo xtask dist             # release package for this OS in dist/ (+ .sha256)
+cargo xtask smoke-dist dist/<archive>       # unpack elsewhere, run CLI, verify-election, start script, HTTP checks
+cargo xtask bump <version> / release-check v<version>
+cargo xtask remote ci [--windows] / remote heavy [--os linux|windows|both] / gh-status   # GitHub (gh CLI)
 cargo test --release --test aggregation -- --ignored --test-threads=1   # depths 1 and 4 (slower, more RAM)
-cargo test --release --test groups         # slow (~5 min): groups, merge, checkpoints
-cargo test --release                       # everything
-cargo test --release --no-default-features # library without recursion (what wasm uses)
-cargo run --release [-- <depth> [<turnout>]]   # CLI demo incl. groups + merge (default depth 3)
-cargo run --release --bin verify-election -- proofs/results/<folder>   # independent check
-cd web && npm run wasm                     # wasm-pack build into web/public/pkg
-cd web && npm run aggregator               # cargo build --release --bin aggregator --bin verify-election
-cd web && npm run dev
-cd chain && forge test && cargo test --release   # Ethereum proof storage (needs Foundry)
 ```
 
 Always build and test with `--release`; recursion is unusably slow in debug.
+
+## CI, releases and the developer panel
+
+- `.github/workflows/`:
+  - `ci.yml`: fast tests, smoke and the panel self-test on push to master and on PRs. It skips
+    `*.md`-only pushes and cancels superseded runs. Windows runs only on master pushes,
+    releases and by hand.
+  - `heavy.yml`: only by hand and from releases. The user's Actions usage is limited, so never
+    add heavy work to push or PR triggers.
+  - `release.yml`: on tag `v*`. It runs every test on both OSes, `dist` on Ubuntu 24.04 and
+    Windows, then `smoke-dist` on 24.04, 26.04 and Windows. Last it publishes the archives,
+    `SHA256SUMS` and the build attestation.
+- **Workflows only call `cargo xtask` tasks.** Put the logic in `xtask/src/tasks.rs` (a new
+  task shows up in `help`, `plan`, `list --json` and the panel), not in YAML.
+- Actions are pinned by commit SHA. Every job has `timeout-minutes`.
+- `rust-toolchain.toml` pins the compiler (1.100) for local builds and CI. Update it on
+  purpose, together with a full `cargo xtask all`.
+- Release package: `web/next.config.ts` has `output: "standalone"`. `jobs.ts` and `/api/info`
+  read these variables, all set by the package's start script:
+  - `VOTER_STARK_HOME`: root for `proofs/` and the aggregator's working directory;
+  - `AGGREGATOR_BIN`;
+  - `VOTER_STARK_VERSION`.
+
+  Without them the server uses the repository and `target/release/aggregator`. The packaged
+  server listens on `127.0.0.1`.
+- `devtools/panel.mjs`:
+  - zero dependencies; it binds to 127.0.0.1;
+  - it checks the Host and Origin headers;
+  - it runs only listed tasks, never git;
+  - `--self-test` checks these guards.
+- Paths that reach JSON or the web app use `/` on every OS (`publish::slash`). `jobs.ts`
+  matches `^proofs/results/`.
 
 ## Rules and invariants
 
@@ -322,7 +363,7 @@ Always build and test with `--release`; recursion is unusably slow in debug.
     `g` = group depth. Read the statement with `statementParts` (`lib/types.ts`).
   - Jobs run one at a time (memory). State is in memory on `globalThis`; finished jobs are also
     written to `proofs/work/jobs/<jobId>.json` (newest 50 kept, older ones and their checkpoint
-    folders pruned; `getJob` still reads the older `proofs/jobs/`), and a successful job's record
+    folders pruned), and a successful job's record
     is copied into its result folder as `job.json`.
   - The page retries a failed poll up to 10 times (not on 404), offers "Resume job" after a
     failure, and can load any job by id. Never let one failed poll abort a multi-minute run.

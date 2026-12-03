@@ -1,0 +1,110 @@
+# Fast checks on every push to master and every pull request (heavy aggregation tests: heavy.yml).
+# The logic lives in `cargo xtask`; run the same thing locally with `cargo xtask ci`.
+name: CI
+
+on:
+  push:
+    branches: [master]
+    paths-ignore: ["**.md"]
+  pull_request:
+    branches: [master]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: Also run the Windows jobs
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      windows:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  rust:
+    name: fast tests + smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows only on pushes to master, releases and when asked for (not on pull requests).
+        os: ${{ fromJSON((github.event_name == 'push' || inputs.windows) && '["ubuntu-26.04","windows-latest"]' || '["ubuntu-26.04"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            wasm -> wasm/target
+            xtask -> xtask/target
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: cargo xtask test fast
+        run: cargo xtask test fast
+      - name: cargo xtask smoke
+        run: cargo xtask smoke
+      - name: developer panel self-test
+        run: node devtools/panel.mjs --self-test
+
+  web:
+    name: web app (ubuntu-26.04)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            wasm -> wasm/target
+            xtask -> xtask/target
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: wasm-pack@0.15.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: cargo xtask test web
+        run: cargo xtask test web
+
+  chain:
+    name: Ethereum storage (ubuntu-26.04)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            chain -> chain/target
+            xtask -> xtask/target
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+      - name: cargo xtask test chain
+        run: cargo xtask test chain

@@ -85,8 +85,6 @@ proofs/
 | a folder in `results/` | That result is gone; nothing else depends on it. |
 | `work/jobs/` | Old job ids can no longer be loaded in the web app. |
 | `work/checkpoints/` | "Restart, reusing finished groups" proves those groups again. |
-| `aggregate-*`, `ballots/`, `jobs/` directly under `proofs/` | Older layout, no longer written; `verify-election` still reads old `aggregate-<hex>/` folders. |
-
 Check any result: `cargo run --release --bin verify-election -- proofs/results/<folder>`. Upload
 `final.bin` to Ethereum with `chain/` (`voter-chain upload --proof …/final.bin` reads the receipt
 commitment from `final.json` beside it).
@@ -167,22 +165,22 @@ receipt roots: `acc' = compress(acc, group_root)`, starting from zero. Inside a 
 
 ## Quick start
 
-Prerequisites: stable Rust, `rustup target add wasm32-unknown-unknown`,
-[wasm-pack](https://github.com/wasm-bindgen/wasm-pack), Node.js.
+**Ready-made package.** Every release on the GitHub Releases page has a package for Linux and
+for Windows (x64). Unpack it and run `./start.sh` (Windows: `start.cmd`), then open
+http://127.0.0.1:3000. It needs only Node.js 20.9 or newer. `README.txt` in the package lists the
+command-line programs.
+
+**From source.** You need:
+- [rustup](https://rustup.rs). `rust-toolchain.toml` pins the compiler (1.100, with the wasm32
+  target), and rustup installs it on the first `cargo` call.
+- [wasm-pack](https://github.com/wasm-bindgen/wasm-pack).
+- Node.js 20.9 or newer.
+- Optional: [Foundry](https://getfoundry.sh), only for `chain/`.
 
 ```bash
-# Rust: CLI demo and tests (always --release; recursion is unusable in debug)
-cargo run --release
-cargo test --release                      # aggregation and group tests take about 10 minutes
-cargo test --release --test negative      # fast ballot tests only
-
-# Browser
-cd web
-npm install
-npm run wasm          # build wasm into public/pkg (about 40 s)
-npm run aggregator    # build the native aggregator binary (target/release/aggregator)
-                      # (cargo build --release --bins also builds verify-election)
-npm run dev           # open http://localhost:3000 and click Run
+cargo xtask build all     # wasm package, native programs (release), web app
+cargo xtask dev           # web test bench on http://127.0.0.1:3000
+cargo xtask demo 3        # or: the whole election in the terminal (depth 3)
 ```
 
 The page runs:
@@ -190,6 +188,96 @@ The page runs:
 2. a parallel proving phase;
 3. the Aggregate phase, which calls the native aggregator (about 2 minutes) and then
    self-checks each voter's receipt in wasm.
+
+## Development
+
+### `cargo xtask`: every build, test and release task
+
+`cargo xtask help` lists the tasks. Each task prints the commands it runs, stops at the first
+failure and ends with a table of how long each step took. `cargo xtask plan <task> [args]` shows
+the commands without running anything.
+
+| Task | What it runs |
+|---|---|
+| `build wasm` / `build native` / `build web` / `build all` | wasm-pack into `web/public/pkg`; `aggregator`, `verify-election` and the CLI in release mode; `next build` |
+| `test fast` | Ballot, depth, package and unit tests; the library without `aggregation`; the wasm build, with a check that no recursion crate reached it. About 3 min. |
+| `test heavy` | `tests/aggregation.rs` and `tests/groups.rs` (recursive aggregation, about 10 min, about 2.5 GB RAM) |
+| `test web` | npm packages, wasm package, `tsc --noEmit`, `next build` |
+| `test chain` | Foundry contract tests (skipped when forge is missing) and the uploader's tests |
+| `smoke` | A CLI election at depth 1, then `verify-election` on what it saved |
+| `ci` / `all` | What GitHub CI runs on a push / that plus `test heavy` |
+| `demo [<depth>] [<turnout>]`, `verify <result folder>`, `dev` | CLI election, independent check of a result, web dev server |
+| `bump <version>`, `release-check <tag>`, `dist`, `smoke-dist <archive>` | Release tasks, see [Releases](#releases) |
+| `remote ci [--windows]`, `remote heavy [--os linux\|windows\|both]`, `gh-status` | Start a GitHub workflow and watch it, or list recent runs (GitHub CLI `gh`) |
+
+**Before you push** changes to `src/`, `tests/` or the circuits, run `cargo xtask test heavy`
+locally. GitHub runs the heavy tests only for releases and on request.
+
+### Developer panel
+
+```bash
+node devtools/panel.mjs        # or: cargo xtask panel  →  http://127.0.0.1:4100
+```
+
+A local page with one tab per group of tasks: Build · Test · CLI · Release · GitHub.
+- Each row has **Run** and **▸ Details**. Details shows:
+  - what the task does;
+  - its arguments: depth, version, a result folder or an archive, picked from lists;
+  - the exact commands it will run, from `cargo xtask plan`, with copy buttons.
+- One console at the bottom streams the output. **■ Stop** ends the task and every process it
+  started.
+- Logs are kept in `devtools/logs/`.
+- The Release tab also lists the git commands for a release. They are only for copying: the
+  panel never runs git.
+- The panel listens on 127.0.0.1 only. It rejects foreign `Host` and `Origin` headers and runs
+  nothing but the tasks from `cargo xtask list --json`. See `devtools/README.md`.
+
+### Continuous integration
+
+The workflows in `.github/workflows/` only call `cargo xtask` tasks.
+
+| Workflow | When | Jobs |
+|---|---|---|
+| `ci.yml` | Push to `master`, pull requests to `master`, by hand. Pushes that change only `*.md` files are skipped; a new push cancels the older run of the same branch. | `test fast` + `smoke` + panel self-test (Linux; Windows too on pushes to master, not on pull requests), `test web`, `test chain` (Linux, Ubuntu 26.04) |
+| `heavy.yml` | Only by hand (`cargo xtask remote heavy --os both`, or Actions → Run workflow) and by releases | `test heavy` on Linux and/or Windows |
+| `release.yml` | Pushing a tag `v*` | see [Releases](#releases) |
+
+Follow the runs with `cargo xtask gh-status`, `gh run watch` or the Actions tab.
+
+### Releases
+
+1. `cargo xtask bump 0.2.0`. This sets the version in `Cargo.toml`, `xtask/Cargo.toml`,
+   `web/package.json` and the lock files.
+2. Commit, then push the commit and the tag:
+
+   ```bash
+   git tag v0.2.0
+   git push origin master v0.2.0
+   ```
+
+   The panel's Release tab shows these commands.
+
+The tag starts `release.yml`:
+1. It checks that the tag equals `v` + the version.
+2. It runs all tests (fast and heavy) on Linux and Windows.
+3. `cargo xtask dist` builds the packages: Linux on Ubuntu 24.04, Windows on windows-latest.
+4. It unpacks each package and runs it (`cargo xtask smoke-dist`). The Linux package is
+   checked on Ubuntu 24.04 and 26.04, the Windows package on Windows.
+5. It publishes a GitHub release with both archives, `SHA256SUMS` and a GitHub build
+   attestation (`gh attestation verify <archive> --repo <owner>/<repo>`).
+
+A tag with a `-` (for example `v0.2.0-rc.1`) becomes a prerelease.
+
+Package layout: `start.sh` / `start.cmd`, `README.txt`, `bin/` (`aggregator`,
+`verify-election`, `voter-stark`), and `web/` (the Next.js standalone server with the wasm
+package). Results go to `proofs/` inside the package. The start script sets:
+- `VOTER_STARK_HOME`, the package root;
+- `AGGREGATOR_BIN`;
+- `VOTER_STARK_VERSION`, shown in the server line and in reports;
+- `HOSTNAME=127.0.0.1`.
+
+Build and check a package locally with `cargo xtask dist`, then
+`cargo xtask smoke-dist dist/<archive>`.
 
 ### Cargo feature `aggregation`
 

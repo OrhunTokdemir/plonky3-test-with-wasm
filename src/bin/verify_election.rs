@@ -5,8 +5,7 @@
 //! ```
 //!
 //! Reads the result folder the aggregator wrote (`election.json`, `final.bin|json`,
-//! `groups/group-<i>.bin|json`, `merges/merge-<level>-<i>.bin|json`; older flat
-//! `proofs/aggregate-<hex>/` folders too) and checks, from scratch:
+//! `groups/group-<i>.bin|json`, `merges/merge-<level>-<i>.bin|json`) and checks, from scratch:
 //! 1. the registrar's ML-DSA-65 signature over `(election id, depth, root)`; with
 //!    `--registrar-key`, that the key is exactly the official one (otherwise compare
 //!    `sha256sum <dir>/registrar-key.bin` with the published fingerprint yourself);
@@ -122,7 +121,7 @@ fn run(dir: &Path, official_key: Option<&str>) -> Result<bool, String> {
 
     // 2. Group key, derived from the circuit alone.
     let groups = (0..e.groups)
-        .map(|i| load(&publish::find_proof(dir, GROUPS_SUBDIR, &format!("group-{i}"))))
+        .map(|i| load(&publish::proof_path(dir, GROUPS_SUBDIR, &format!("group-{i}"))))
         .collect::<Result<Vec<_>, _>>()?;
     reset_peak();
     let t = Instant::now();
@@ -161,7 +160,7 @@ fn run(dir: &Path, official_key: Option<&str>) -> Result<bool, String> {
             width = pairs.len() + carry as usize;
             tree.push(
                 (0..width)
-                    .map(|i| load(&publish::find_proof(dir, MERGES_SUBDIR, &format!("merge-{lvl}-{i}"))))
+                    .map(|i| load(&publish::proof_path(dir, MERGES_SUBDIR, &format!("merge-{lvl}-{i}"))))
                     .collect::<Result<Vec<_>, _>>()?,
             );
         }
@@ -187,9 +186,9 @@ fn run(dir: &Path, official_key: Option<&str>) -> Result<bool, String> {
                 width = pairs.len() + carry as usize;
                 lvl += 1;
             }
-            publish::find_proof(dir, MERGES_SUBDIR, &format!("merge-{lvl}-0"))
+            publish::proof_path(dir, MERGES_SUBDIR, &format!("merge-{lvl}-0"))
         } else {
-            publish::find_proof(dir, GROUPS_SUBDIR, "group-0")
+            publish::proof_path(dir, GROUPS_SUBDIR, "group-0")
         };
         let same_proof = std::fs::read(&final_path).ok() == std::fs::read(top.with_extension("bin")).ok();
         let final_statement = std::fs::read(dir.join(format!("{FINAL}.json")))
@@ -202,7 +201,7 @@ fn run(dir: &Path, official_key: Option<&str>) -> Result<bool, String> {
             "",
         );
     } else if e.merged.is_some() || e.groups == 1 {
-        println!("note  no final.bin here (older layout): the top proof is the last merge or the only group");
+        ok &= check("final.bin is present (there is a single final proof)", false, "missing");
     }
 
     // 5. Group receipt roots → receipt commitment.

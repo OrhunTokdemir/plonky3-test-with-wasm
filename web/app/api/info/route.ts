@@ -33,6 +33,8 @@ export async function GET() {
       node: process.version,
       aggregatorBuiltAt: bin ? bin.mtime.toISOString() : null,
       gitCommit: commit,
+      // Set by a release package's start script; null when run from the repository.
+      version: process.env.VOTER_STARK_VERSION ?? null,
     },
     { headers: { "cache-control": "no-store" } },
   );

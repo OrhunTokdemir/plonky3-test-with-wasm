@@ -1,0 +1,55 @@
+# Heavy tests: recursive aggregation (tests/aggregation.rs, tests/groups.rs), ~20–40 min per OS.
+# Never on push or pull request (Actions usage): started by hand
+#   cargo xtask remote heavy [--os linux|windows|both]     (or the Actions tab → Run workflow)
+# and by every release (release.yml). Locally: `cargo xtask test heavy`.
+name: Heavy tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runners
+        type: choice
+        options: [linux, windows, both]
+        default: linux
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        default: both
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heavy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  heavy:
+    name: heavy tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os == 'both' && '["ubuntu-26.04","windows-latest"]' || (inputs.os == 'windows' && '["windows-latest"]' || '["ubuntu-26.04"]')) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            xtask -> xtask/target
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: cargo xtask test heavy
+        run: cargo xtask test heavy
