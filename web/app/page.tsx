@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Benchmarks } from "./components/Benchmarks";
+import { useConfirm } from "./components/ConfirmDialog";
 import { ConsolePanel } from "./components/ConsolePanel";
 import { GlossaryPanel } from "./components/GlossaryPanel";
 import { HistoryCard } from "./components/HistoryCard";
@@ -12,10 +13,11 @@ import { ServerJobBar } from "./components/ServerJobPanel";
 import { ServerLine } from "./components/ServerCard";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { Spinner } from "./components/ui";
+import { DEFAULT_BUDGET_GB, MAX_TURNOUT, aggPlan, fmtEstimate, planText, runSeconds } from "./lib/estimates";
 import { buildReport, HISTORY_MAX, loadHistory, saveHistory, type Report } from "./lib/report";
 import {
-  action, aggregate, beaconStopJobs, benchmark, cancel, checkReceipts, createElection, depthSweep, followAggregate, jobOptions, loadJob, log,
-  newSession, onJobsChanged, proveAll, runningJobs, stopJob, updateServerJob, type Session,
+  action, aggOptions, aggregate, beaconStopJobs, benchmark, cancel, checkReceipts, createElection, depthSweep, followAggregate, jobOptions, loadJob, log,
+  BENCH_BALLOTS, newSession, onJobsChanged, proveAll, runningJobs, stopJob, updateServerJob, type Session,
 } from "./lib/stages";
 import { emptySuite, runSuite, type SuiteState } from "./lib/suite";
 import { emptyState, type ServerInfo, type Stage } from "./lib/types";
@@ -36,7 +38,10 @@ const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: "bench", label: "Benchmarks", hint: "Measure browser proving and server aggregation" },
   { id: "reports", label: "Reports", hint: "Download results, compare runs" },
 ];
-type Prefs = { depth: number; workers: number; pattern: string; deviceNotes: string; includePrivate: boolean; mode: Mode; keepAlive: boolean };
+type Prefs = {
+  depth: number; turnout: number; budgetGb: number; merge: boolean; workers: number; pattern: string; deviceNotes: string; includePrivate: boolean; mode: Mode;
+  keepAlive: boolean;
+};
 
 function readPrefs(): Partial<Prefs> {
   try {
@@ -51,8 +56,11 @@ function newId() {
 }
 
 export default function Home() {
-  const [range, setRange] = useState({ min: 1, max: 5 });
+  const [range, setRange] = useState({ min: 1, max: 16, recommended: 10 });
   const [depth, setDepth] = useState(1);
+  const [turnout, setTurnoutRaw] = useState(2);
+  const [agg, setAgg] = useState({ budgetGb: DEFAULT_BUDGET_GB, merge: true });
+  const [confirmEl, ask] = useConfirm();
   const [workers, setWorkers] = useState(4);
   const [cores, setCores] = useState(8);
   const [pattern, setPattern] = useState("roundrobin");
@@ -93,6 +101,8 @@ export default function Home() {
     const hc = navigator.hardwareConcurrency || 4;
     setCores(hc);
     if (typeof p.depth === "number") setDepth(p.depth);
+    if (typeof p.turnout === "number") setTurnoutRaw(p.turnout);
+    if (typeof p.budgetGb === "number" && typeof p.merge === "boolean") setAgg({ budgetGb: p.budgetGb, merge: p.merge });
     setWorkers(typeof p.workers === "number" ? p.workers : Math.min(hc, 8));
     if (typeof p.pattern === "string") setPattern(p.pattern);
     if (typeof p.deviceNotes === "string") setDeviceNotes(p.deviceNotes);
@@ -107,7 +117,7 @@ export default function Home() {
     // Depth bounds come from Rust (via wasm), so the GUI cannot drift from what the circuits support.
     const w = spawn();
     call(w, { cmd: "ping" })
-      .then((r) => setRange({ min: r.minDepth, max: r.maxDepth }))
+      .then((r) => setRange({ min: r.minDepth, max: r.maxDepth, recommended: r.recommendedMaxDepth ?? r.maxDepth }))
       .catch((e) => log(R, "setup", `could not load wasm: ${errText(e)} (run npm run wasm?)`, "error"))
       .finally(() => terminate(w));
   }, [R]);
@@ -115,11 +125,22 @@ export default function Home() {
   useEffect(() => {
     if (!prefsLoaded) return;
     try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, workers, pattern, deviceNotes, includePrivate, mode, keepAlive } satisfies Prefs));
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, turnout, budgetGb: agg.budgetGb, merge: agg.merge, workers, pattern, deviceNotes, includePrivate, mode, keepAlive } satisfies Prefs));
     } catch {
       // Private mode or blocked storage: settings just aren't remembered.
     }
-  }, [prefsLoaded, depth, workers, pattern, deviceNotes, includePrivate, mode, keepAlive]);
+  }, [prefsLoaded, depth, turnout, agg, workers, pattern, deviceNotes, includePrivate, mode, keepAlive]);
+
+  // Turnout never exceeds the registered voters (or the 1024-ballot aggregation limit).
+  const maxTurnout = Math.min(2 ** depth, MAX_TURNOUT);
+  const setTurnout = (n: number) => setTurnoutRaw(Math.max(1, Math.min(n, maxTurnout)));
+  useEffect(() => {
+    if (turnout > maxTurnout) setTurnoutRaw(maxTurnout);
+  }, [turnout, maxTurnout]);
+  useEffect(() => {
+    aggOptions.budgetGb = agg.budgetGb;
+    aggOptions.merge = agg.merge;
+  }, [agg]);
 
   // Server jobs: re-render on changes; stop them when the page closes (unless kept alive).
   useEffect(() => {
@@ -142,7 +163,7 @@ export default function Home() {
   }, [busy]);
 
   const e = st.election;
-  const maxWorkers = Math.max(1, Math.min(cores, e?.voters ?? 2 ** depth));
+  const maxWorkers = Math.max(1, Math.min(cores, e?.participants.length ?? turnout));
   const nWorkers = Math.min(workers, maxWorkers);
   const lines = useMemo(
     () => [...R.state.log, ...T.state.log, ...B.state.log].sort((a, b) => a.at - b.at),
@@ -171,19 +192,55 @@ export default function Home() {
     });
   }
 
+  /**
+   * Depths above the recommended maximum are experimental: ask before creating such an election.
+   * Nothing is remembered; every experimental election is confirmed again.
+   */
+  async function confirmDepth(d: number, n: number, what: string): Promise<boolean> {
+    if (d <= range.recommended) return true;
+    const plan = aggPlan(n, agg.budgetGb, cores, agg.merge);
+    return ask({
+      title: `Experimental depth ${d}`,
+      confirm: "Yes, continue",
+      body: (
+        <>
+          <p>
+            <b>Experimental depth: needs high CPU power and a lot of memory. Are you sure?</b>
+          </p>
+          <p>
+            Depth {d} registers {(2 ** d).toLocaleString("en")} voters (the recommended maximum is depth {range.recommended},{" "}
+            {(2 ** range.recommended).toLocaleString("en")} voters). Building the voter list and the paths takes longer, and the page holds more data.
+          </p>
+          <p className="muted">
+            {what}: {n.toLocaleString("en")} ballot(s) · {planText(plan)} · {fmtEstimate(runSeconds(n, Math.min(workers, cores), agg.budgetGb))} · peak ≈{plan.ramGb.toFixed(1)} GB server memory.
+          </p>
+        </>
+      ),
+    });
+  }
+
   /** Start an action on a session unless anything is running already. */
   const act = (S: Session, label: string, stage: Stage, fn: () => Promise<unknown>) => (busy ? undefined : action(S, label, stage, fn));
 
   const run = {
-    create: () =>
-      act(R, "creating the election", "setup", async () => {
+    create: async () => {
+      if (busy || !(await confirmDepth(depth, turnout, "This run"))) return;
+      return act(R, "creating the election", "setup", async () => {
         reportId.current = newId();
-        await createElection(R, depth);
-      }),
+        await createElection(R, depth, turnout);
+      });
+    },
     prove: () => act(R, "proving ballots", "ballots", () => proveAll(R, nWorkers, pattern)),
     aggregate: () =>
       act(R, "building the aggregate proof", "aggregation", async () => {
         await aggregate(R, { aggregateAttacks: false });
+        setStep(3);
+        remember();
+      }),
+    restart: () =>
+      act(R, "restarting the aggregation job", "aggregation", async () => {
+        const old = R.state.agg?.jobId;
+        await aggregate(R, { aggregateAttacks: false, resumeOf: old });
         setStep(3);
         remember();
       }),
@@ -195,20 +252,22 @@ export default function Home() {
         remember();
       }),
     receipts: () => act(R, "checking receipts", "receipts", () => checkReceipts(R)),
-    all: () =>
-      act(R, "running all steps", "setup", async () => {
+    all: async () => {
+      if (busy || !(await confirmDepth(depth, turnout, "This run"))) return;
+      return act(R, "running all steps", "setup", async () => {
         reportId.current = newId();
         setStep(0);
-        await createElection(R, depth);
+        await createElection(R, depth, turnout);
         setStep(1);
-        await proveAll(R, Math.min(workers, cores, 2 ** depth), pattern);
+        await proveAll(R, Math.min(workers, cores, turnout), pattern);
         if (!Object.values(R.state.ballots.rows).every((r) => r.result === "Ok(())")) throw new Error("not every ballot was accepted; stopping before aggregation");
         setStep(2);
         await aggregate(R, { aggregateAttacks: false });
         setStep(3);
         log(R, "setup", "all steps complete ✓");
         remember();
-      }),
+      });
+    },
   };
 
   const historyCard = (
@@ -299,6 +358,11 @@ export default function Home() {
             busy={busy}
             depth={depth}
             setDepth={setDepth}
+            turnout={turnout}
+            setTurnout={setTurnout}
+            agg={agg}
+            setAgg={setAgg}
+            cores={cores}
             range={range}
             workers={nWorkers}
             setWorkers={setWorkers}
@@ -311,6 +375,7 @@ export default function Home() {
             onProve={run.prove}
             onAggregate={run.aggregate}
             onResume={run.resume}
+            onRestart={run.restart}
             onReceipts={run.receipts}
             onReports={() => setMode("reports")}
           />
@@ -319,7 +384,7 @@ export default function Home() {
           <SecurityTests
             suite={suiteOut}
             busy={busy}
-            runElection={e ? { depth: e.depth, voters: e.voters } : undefined}
+            runElection={e ? { depth: e.depth, voters: e.voters, turnout: e.participants.length } : undefined}
             workers={Math.min(cores, 8)}
             onRun={(o) => {
               const S = o.fresh ? T : R;
@@ -337,9 +402,12 @@ export default function Home() {
             busy={busy}
             cores={cores}
             range={range}
-            onWorkers={(w, d) => act(B, "worker benchmark", "ballots", () => benchmark(B, w, d))}
+            onWorkers={async (w, d) => {
+              if (busy || !(await confirmDepth(d, Math.min(2 ** d, BENCH_BALLOTS), "Proving benchmark (no aggregation)"))) return;
+              act(B, "worker benchmark", "ballots", () => benchmark(B, w, d));
+            }}
             onSweep={(depths, w) =>
-              act(B, "depth sweep", "aggregation", async () => {
+              act(B, "group-size sweep", "aggregation", async () => {
                 B.state.sweep = [];
                 await depthSweep(B, depths, w, (row) => {
                   B.state.sweep.push(row);
@@ -373,6 +441,7 @@ export default function Home() {
         }}
       />
       {glossary && <GlossaryPanel onClose={() => setGlossary(false)} />}
+      {confirmEl}
     </div>
   );
 }

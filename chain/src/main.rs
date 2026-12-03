@@ -37,9 +37,11 @@ sol!(
 
 /// BabyBear modulus: every statement limb must be canonical.
 const BABYBEAR_P: u32 = 2_013_265_921;
-const STATEMENT_LEN: usize = 20;
-/// `agg_pv::RECEIPT_ROOT`.
-const RECEIPT_ROOT_AT: usize = 9;
+const STATEMENT_LEN: usize = 45;
+/// `agg_pv::FINAL + agg_pv::ACC`: the receipt commitment.
+const RECEIPT_ROOT_AT: usize = 36;
+/// `agg_pv::FINAL`: the final state (root at +2, election id at +10, tally at +11).
+const FINAL_AT: usize = 22;
 const ANVIL_CHAIN_ID: u64 = 31337;
 /// Anvil / Hardhat default account #0. Public knowledge; only ever used on chain 31337.
 const ANVIL_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
@@ -71,7 +73,7 @@ enum Cmd {
         /// Receipt root (64 hex chars). Defaults to the hex in the proof file name.
         #[arg(long)]
         root: Option<String>,
-        /// JSON with the 20-u32 statement: either a bare array or the aggregator response
+        /// JSON with the 45-u32 statement: either a bare array or the aggregator response
         /// (an object with a `statement` field).
         #[arg(long)]
         statement: Option<PathBuf>,
@@ -325,10 +327,11 @@ async fn info(provider: &DynProvider, registry: Address, root: B256) -> Result<(
     if e.hasStatement {
         let s = &e.statement;
         let hex8 = |at: usize| s[at..at + 8].iter().map(|x| format!("{x:08x}")).collect::<String>();
-        println!("eligibility {}", hex8(0));
-        println!("election id {}", s[8]);
+        println!("eligibility {}", hex8(FINAL_AT + 2));
+        println!("election id {}", s[FINAL_AT + 10]);
         println!("receipts    {}", hex8(RECEIPT_ROOT_AT));
-        println!("tally       {:?}", &s[17..]);
+        println!("tally       {:?}", &s[FINAL_AT + 11..FINAL_AT + 14]);
+        println!("ballots     {}", s[STATEMENT_LEN - 1]);
     } else {
         println!("statement   (none)");
     }
@@ -372,7 +375,7 @@ fn load_statement(path: &Path) -> Result<[u32; STATEMENT_LEN]> {
     Ok(out)
 }
 
-/// statement[9..17] packed big-endian, matching `ProofRegistry.statementRoot`.
+/// statement[36..44] packed big-endian, matching `ProofRegistry.statementRoot`.
 fn statement_root(s: &[u32; STATEMENT_LEN]) -> B256 {
     let mut b = [0u8; 32];
     for (i, limb) in s[RECEIPT_ROOT_AT..RECEIPT_ROOT_AT + 8].iter().enumerate() {
@@ -428,15 +431,15 @@ mod tests {
     #[test]
     fn statement_json_forms() {
         let dir = std::env::temp_dir();
-        let arr: Vec<u32> = (0..20).collect();
+        let arr: Vec<u32> = (0..STATEMENT_LEN as u32).collect();
         let a = dir.join("voter_chain_stmt_a.json");
         std::fs::write(&a, serde_json::to_string(&arr).unwrap()).unwrap();
-        assert_eq!(load_statement(&a).unwrap()[19], 19);
+        assert_eq!(load_statement(&a).unwrap()[44], 44);
         let b = dir.join("voter_chain_stmt_b.json");
         std::fs::write(&b, serde_json::json!({ "ok": true, "statement": arr }).to_string()).unwrap();
         assert_eq!(load_statement(&b).unwrap()[5], 5);
         let c = dir.join("voter_chain_stmt_c.json");
-        std::fs::write(&c, format!("[{}]", vec![BABYBEAR_P.to_string(); 20].join(","))).unwrap();
+        std::fs::write(&c, format!("[{}]", vec![BABYBEAR_P.to_string(); STATEMENT_LEN].join(","))).unwrap();
         assert!(load_statement(&c).is_err());
     }
 }

@@ -8,17 +8,27 @@ can check their own vote against.
 > **NOT AUDITED.** Research code. Do not use for real elections.
 
 - `2^depth` registered voters in a Poseidon2 Merkle tree; a leaf is `H(secret)`. The depth
-  (1–5, default 3 = 8 voters) is chosen per election, e.g. in the web GUI.
+  is chosen per election: 1–10 (up to 1,024 voters) is the recommended range, 11–16 (up to
+  65,536 voters) is experimental and the web GUI asks for confirmation. Any number of the
+  registered voters, up to 1,024, can vote in one aggregation.
 - A voter proves "I know a secret whose leaf is in the tree with this root" and publishes a
   nullifier `H(secret, election_id)` (stops double voting) plus their vote. The proof reveals
   nothing else.
 - The registrar signs `(election_id, depth, root)` with **ML-DSA-65** (FIPS 204). The signed
   depth selects the `VoterAir` that every ballot is verified against.
 - Everything is hash-based (Poseidon2 over BabyBear, FRI): no elliptic curves or factoring.
-- A native **aggregator** verifies all `2^depth` ballot STARKs *inside a recursive circuit*
-  ([Plonky3-recursion](https://github.com/Plonky3/Plonky3-recursion)) and outputs one proof of
-  `(eligibility_root, election_id, receipt_root, tally)`. Each voter gets a Merkle receipt path
-  and checks **only their own** `(nullifier, vote)` against `receipt_root`.
+- A native **aggregator** sorts all ballots by nullifier and splits them into groups of at most
+  32 that fit a memory budget (default 24 GB). Each **group proof** verifies its ballot STARKs
+  *inside a recursive circuit* ([Plonky3-recursion](https://github.com/Plonky3/Plonky3-recursion))
+  and proves the nullifiers strictly increase, also into the next group. The group proofs are then
+  **merged** pairwise into one proof of
+  `(eligibility_root, election_id, receipt_commitment, tally, ballot count)`. Double votes are
+  ruled out by the proofs themselves, inside each group and across group borders.
+- Each voter gets a receipt (their group and a Merkle path) and checks **only their own**
+  `(nullifier, vote)` against their group's receipt root, which the published group roots tie to
+  the proven `receipt_commitment`.
+- `verify-election` checks a published result from scratch: registrar signature, every group
+  proof and merge proof against keys it derives itself, the group chain and the receipt roots.
 
 ## Architecture
 
@@ -31,34 +41,69 @@ can check their own vote against.
                                       reject double votes, tally)
         │ Aggregate phase (background job)
         ├── POST /api/aggregate ─────▶ app/api/aggregate/route.ts ─▶ jobs.ts queue ──stdin JSON──▶ target/release/aggregator
-        │   ◀── 202 { jobId }                                                          aggregate 2^d → 1 (recursive)
-        └── GET /api/aggregate/<id> ─▶ app/api/aggregate/[id]/route.ts                 derive verifier key, verify
-            (poll: stage, elapsed)     ◀──── statement + 2^d receipt paths ─────────── save proofs/aggregate-*.bin
+        │   ◀── 202 { jobId }                                                          sort, split into groups,
+        └── GET /api/aggregate/<id> ─▶ app/api/aggregate/[id]/route.ts                 prove groups, merge 2→1 …
+            (poll: stage, elapsed)     ◀──── statement + receipt paths ─────────────── derive keys, verify all
+                                                                                       save proofs/aggregate-<hex>/
                                                                                        + proofs/ballots/<nullifier>.bin
  voter-device worker (wasm)
-   verify_receipt(own nullifier, own vote, own path, receipt_root)  → ✓ / ✗
+   verify_receipt(own nullifier, own vote, own path, group, group roots, commitment)  → ✓ / ✗
 ```
 
 Recursive aggregation runs natively because it is far too heavy for wasm. Compiling the
-recursion crates for wasm takes more than 35 minutes, and aggregation peaks around 2.3 GB of
-memory for 8 ballots (growing roughly linearly with the ballot count). Next.js only queues it as
-a background job and the page polls the job's stage; results are also kept in
-`proofs/jobs/<id>.json`. Ballot proving and verifying and the receipt checks stay in the browser.
+recursion crates for wasm takes more than 35 minutes, and one group proof peaks around 2.3 GB of
+memory for 8 ballots and 9 GB for 32 (roughly linear in the group size). That is why ballots are
+split into groups: memory depends on the group size, not on the number of voters. Next.js only
+queues the aggregation as a background job and the page polls the job's stage; results are also
+kept in `proofs/jobs/<id>.json`, and finished group proofs in `proofs/jobs/<id>/groups/` so a
+stopped job can be restarted without proving them again. Ballot proving and verifying and the
+receipt checks stay in the browser.
+
+### How double voting is ruled out across groups
+
+1. The aggregator sorts all ballots by their nullifier key (the first two nullifier limbs, 62
+   bits) and cuts the sorted list into groups.
+2. A group proof shows that its keys strictly increase and that its last key is below a public
+   `next_key`, which is the first key of the next group (the last group uses the maximum).
+3. Its public statement is `[initial state, final state, count]`. A state is
+   `(key, eligibility root, election id, tally, receipt commitment)`; the initial key is the
+   group's first key, the final key is `next_key`.
+4. A merge proof verifies two neighbouring proofs and that the left one's final state equals the
+   right one's initial state. So the keys strictly increase over the whole election: the same
+   nullifier cannot appear twice, not even in two groups. Without a merge, the verifier compares
+   the public statements of neighbouring groups in the same way.
+
+Two different voters whose 62-bit keys collide (probability about 2^-42 at 1,024 ballots) only
+make the aggregation fail; they can never let a double vote through.
+
+| Ballots | Groups (24 GB budget) | Peak RAM (estimate) | Time (estimate, 8 cores) |
+|---|---|---|---|
+| 8 | 1 of 8 | ≈2.3 GB | ≈2.5 min |
+| 32 | 1 of 32 | ≈9 GB | ≈8 min |
+| 128 | 4 of 32, 2 at once, merged 4→2→1 | ≈19 GB | ≈20 min |
+| 1,024 | 32 of 32, 2 at once, merged in 5 levels | ≈19 GB | ≈2 h |
+
+Independent verification of a merged result rebuilds the keys and peaked at 0.53 GB.
 
 | Path | What |
 |---|---|
 | `src/air.rs` | `VoterAir::new(depth)`: one Poseidon2 permutation per row (leaf, `depth` Merkle levels, nullifier), vote range check, public-value layout `pv` |
 | `src/stark.rs` | ZK uni-stark config (hiding FRI, salted Merkle), `prove_eligibility` / `verify_eligibility_at(depth)` |
-| `src/hash.rs`, `src/tree.rs` | Native Poseidon2 hashes (leaf, compress, nullifier, receipt leaf) and the Merkle tree (`MIN_DEPTH..=MAX_DEPTH`) |
+| `src/hash.rs`, `src/tree.rs` | Native Poseidon2 hashes (leaf, compress, nullifier, receipt leaf) and the Merkle tree (`MIN_DEPTH..=MAX_DEPTH`, `RECOMMENDED_MAX_DEPTH`, `MAX_TURNOUT_DEPTH`, `MAX_GROUP_DEPTH`) |
 | `src/registry.rs`, `src/ballot.rs` | Registrar (ML-DSA-65 signed root), `BallotBox` (verify, nullifier set, tally) |
 | `src/proof_store.rs` | Portable ballot files `proofs/ballots/<nullifier>.bin` |
-| `src/receipts.rs` | Receipt tree, `verify_receipt`, path encoding for wasm/JSON |
-| `src/aggregate.rs` | *(feature `aggregation`)* recursion configs, the 2^depth→1 circuit, `aggregate`, `AggregateVerifier::derive_for(depth)` |
+| `src/receipts.rs` | Receipt trees (one per group), `receipt_commitment`, `verify_receipt_in`, path encoding for wasm/JSON |
+| `src/aggregate.rs` | *(feature `aggregation`)* recursion configs, the group circuit (sorted keys, masked empty slots), `GroupProver`, `AggregateStatement`, `AggregateVerifier::derive_group(tree_depth, group_depth)` |
+| `src/merge.rs` | *(feature `aggregation`)* 2→1 merge proofs via state-transition composition, `merge_all`, `verify_tree` |
+| `src/election.rs` | *(feature `aggregation`)* budget planner, sort and split, parallel group proving, checkpoints, `merge_groups`, `verify_groups` |
 | `src/bin/aggregator.rs` | *(feature `aggregation`)* JSON stdin→stdout aggregator used by the web app |
+| `src/bin/verify_election.rs` | *(feature `aggregation`)* `verify-election <proofs/aggregate-…>`: independent check of a published result |
 | `src/main.rs` | CLI demo: register, vote, attacks, stored proof, aggregation, receipts, tally |
 | `tests/negative.rs` | Soundness and negative tests for ballots (15) |
-| `tests/depth.rs` | Runtime tree depth: every depth proves/verifies, depth bound to the signature (5) |
+| `tests/depth.rs` | Runtime tree depth: every depth 1–16 proves/verifies, depth bound to the signature (5) |
+| `tests/package.rs` | Voter-side election-package check (2) |
 | `tests/aggregation.rs` | Aggregation and receipt tests (12, plus 2 slow `--ignored` ones at depths 1 and 4) |
+| `tests/groups.rs` | Groups: partly filled group, chaining, double vote across a group border (circuit alone), merge + independent `verify_tree`, checkpoint resume (5) |
 | `wasm/` | wasm-bindgen wrapper (`Election`, `prove_ballot`, `verify_receipt`), built without `aggregation` |
 | `web/` | Next.js test bench: guided run, security test suite, benchmarks, reports; Web Workers (`public/worker.js`); background aggregation job API |
 | `chain/` | Stores aggregate proofs on Ethereum (SSTORE2 chunks + `ProofRegistry`), see `chain/README.md` |
@@ -68,16 +113,17 @@ a background job and the page polls the job's stage; results are also kept in
 | Proof | Public values |
 |---|---|
 | Ballot (`air::pv`) | `root[8], nullifier[8], election_id, vote` |
-| Aggregate (`aggregate::agg_pv`) | `eligibility_root[8], election_id, receipt_root[8], tally[3]` |
+| Group / merge (`aggregate::agg_pv`, 45) | `initial[22], final[22], count`; a state is `key[2], eligibility_root[8], election_id, tally[3], receipt_commitment[8]` |
 
-The receipt leaf is `Poseidon2(nullifier ‖ vote ‖ 3 ‖ 0…)[..8]`. Internal nodes reuse the voter
-tree's `compress`. Inside the aggregation circuit:
+The receipt leaf is `Poseidon2(nullifier ‖ vote ‖ 3 ‖ 0…)[..8]`; empty group slots give a zero
+leaf. Internal nodes reuse the voter tree's `compress`. The receipt commitment folds the group
+receipt roots: `acc' = compress(acc, group_root)`, starting from zero. Inside a group circuit:
 
-- every ballot STARK is verified;
-- all roots and election ids must be equal;
-- nullifiers must be pairwise distinct;
-- the tally is summed from the votes;
-- `receipt_root` is recomputed from the ballots.
+- every ballot STARK is verified (empty slots repeat slot 0 and are masked out);
+- all roots and election ids equal the state's;
+- nullifier keys strictly increase and stay below `next_key` (no double vote);
+- the tally is summed from the votes onto the initial tally;
+- the group receipt root is recomputed and folded into the commitment.
 
 ## Quick start
 
@@ -87,7 +133,7 @@ Prerequisites: stable Rust, `rustup target add wasm32-unknown-unknown`,
 ```bash
 # Rust: CLI demo and tests (always --release; recursion is unusable in debug)
 cargo run --release
-cargo test --release                      # aggregation tests take about 3 minutes
+cargo test --release                      # aggregation and group tests take about 10 minutes
 cargo test --release --test negative      # fast ballot tests only
 
 # Browser
@@ -95,6 +141,7 @@ cd web
 npm install
 npm run wasm          # build wasm into public/pkg (about 40 s)
 npm run aggregator    # build the native aggregator binary (target/release/aggregator)
+                      # (cargo build --release --bins also builds verify-election)
 npm run dev           # open http://localhost:3000 and click Run
 ```
 
@@ -117,12 +164,17 @@ explained on hover) and an Auto / Light / Dark theme switch.
 
 - **Run test** walks through one election in four guided steps. Each step has a "what happens"
   box (what it proves, where it runs, how long it takes), one main button, and its result table:
-  1. **Set up the election:** pick a size (Quick 2 voters … Maximum 32, each with a time and
-     server-RAM estimate). Shows the root, the signature and the voter list.
+  1. **Set up the election:** pick a size (Quick 2 voters … Maximum 1,024, each with a time and
+     server-RAM estimate), or under Advanced a tree depth (Recommended 1–10, Experimental 11–16,
+     which asks "Experimental depth: needs high CPU power and a lot of memory. Are you sure?"),
+     how many voters vote, the server memory budget and whether to merge. A plan line shows the
+     groups, merge levels, time and peak memory. Shows the root, the signature and the voter list.
   2. **Cast ballots:** every voter proves and submits a ballot. The table shows prove time,
      verify time, proof size and the ballot-box result.
   3. **Build the aggregate proof:** a background server job, with server stages and the result
-     (proof size, times, peak RAM, statement, tally).
+     (groups, merge tree, proof size, times, peak RAM per stage, statement, tally, ballot count
+     compared with the ballot box, and the `verify-election` command to check it yourself). A
+     failed or stopped job can be restarted, reusing the group proofs it already finished.
   4. **Check receipts and verdict:** every voter checks their receipt. A summary verdict says
      what was proven.
 
@@ -137,15 +189,20 @@ explained on hover) and an Auto / Light / Dark theme switch.
   - ballot box: tampered, cut-off or vote-changed proof, non-existent candidate, fake or
     out-of-range nullifier, voter not on the list, ballot from another election or tree size,
     replay, voting twice;
-  - aggregator: a bad ballot hidden in the batch, checked with the fast pre-check and optionally
-    against the recursive circuit alone;
-  - aggregate proof: flipped bytes, inflated or moved tally, changed roots or election id;
+  - aggregator: a bad ballot hidden in the batch, the same ballot twice (also in two different
+    groups), checked with the fast pre-check and optionally against the recursive circuit alone;
+    a dropped ballot is caught by comparing the proven ballot count with the ballot box;
+  - aggregate proof: flipped bytes, inflated or moved tally, changed roots, election id, ballot
+    count or nullifier range, groups out of order or left out, and an inflated tally on the
+    merged proof;
   - receipts: wrong vote, corrupted path, someone else's receipt.
 
-  Presets: Quick (≈20 s), Standard, Full (≈1 min). The suite prepares its own small election. A
-  test PASSES when the attack is rejected; a FAIL would be a security bug.
-- **Benchmarks:** browser proving on 1 vs N workers, and a depth sweep (aggregation time, proof
-  size and server memory per depth, with charts).
+  Presets: Quick (≈20 s), Standard, Full. The suite prepares its own small election (4
+  registered voters, 3 vote, groups of 2, so there are two groups and one merge). A test PASSES
+  when the attack is rejected; a FAIL would be a security bug.
+- **Benchmarks:** browser proving on 1 vs N workers at any tree depth (rows of several depths
+  are kept for comparison: proving hardly depends on the depth), and a group-size sweep (time,
+  proof size and server memory of one group of 2–32 ballots, with charts).
 - **Reports:** downloads, run history and comparison.
 
 **Stopping server jobs.** While an aggregation runs, one line in the header shows its process id
@@ -166,7 +223,7 @@ own output. It opens by itself on errors.
 
 The **Reports** tab downloads the current session (or a past server job loaded by id) as a
 self-contained **HTML** page (print it to PDF), an **Excel** workbook (Summary, Verdict, Setup, Proving,
-Ballots, Pipeline, Benchmark, Security tests, Depth sweep, Aggregation stages, Receipts,
+Ballots, Pipeline, Benchmark, Security tests, Group-size sweep, Aggregation stages, Receipts,
 Comparison, Log) or **JSON**. Optional free-text "device
 notes" and the server's CPU/RAM go into the report unless the privacy toggle is off. Runs are kept
 in the browser's history (last 20); select several, or import older `.json`/`.html` reports, to
@@ -182,7 +239,10 @@ Measured on the development machine, single-threaded native unless noted:
 | Aggregate 8 → 1 | 106–150 s, about 2.3 GB peak RSS, about 330–340 KiB |
 | Aggregate 2 → 1 (depth 1) | about 21–26 s, about 290 KiB |
 | Aggregate 16 → 1 (depth 4) | about 197 s, about 4.7 GB peak RSS |
-| Derive the aggregate verifier key from scratch | 22–30 s |
+| Group of 32 (tree depth 10) | build 75 s at 2.2 GB, prove 290–320 s at 8.95 GB peak, about 405 KiB |
+| Merge 2 → 1 | 58–62 s, 1.66 GB peak, about 343 KiB |
+| Independent `verify_tree` of a 2-group merge | about 10 s, 0.53 GB peak |
+| Derive the aggregate verifier key from scratch | 22–30 s (8 slots), 75 s (32 slots) |
 | Verify the aggregate | about 20 ms |
 | wasm bundle | 819 KiB |
 
@@ -200,15 +260,20 @@ Measured on the development machine, single-threaded native unless noted:
 - **Registrar signature checks are native, not in the STARK.** Voter devices check the signed
   root against the published key fingerprint before proving, and the aggregator checks it when
   given `registrarKey`. Auditors of an aggregate must still compare `statement.eligibility_root`
-  with the registrar-signed root. The fingerprint must reach voters on a channel they trust.
+  with the registrar-signed root (`verify-election` does). The fingerprint must reach voters on a
+  channel they trust.
+- **The ballot count is not bound to the ballot box.** Any turnout gives a valid aggregate, so
+  an aggregator that leaves a ballot out produces a valid proof with a smaller count. Compare the
+  proven count with the ballot box's published count; the dropped voter also finds no receipt.
 - **Receipt privacy:** a receipt path reveals sibling hashes. With only 3 candidates a sibling
   leaf's vote can be brute-forced from a known nullifier. Nullifiers and votes are public per
   ballot anyway.
 - **Invalid-child test gap:** a ballot whose vote was changed after proving is rejected while
   the aggregator rebuilds its FRI query paths, before the circuit runs. Duplicate nullifiers and
   mixed elections are rejected inside the circuit.
-- **Batch size = voter count:** one aggregate covers all `2^depth` ballots, so aggregation
-  memory caps the depth at 5 (32 ballots). Larger electorates would need 2→1 tree aggregation.
+- **Turnout cap:** one aggregation takes at most 1,024 ballots (`MAX_TURNOUT_DEPTH`): 32 groups
+  and about 2 hours on an 8-core machine. Deeper trees (up to 2^16 registered voters) are
+  supported for registration and ballots; their turnout per aggregation is still capped.
 - **Job state is in memory:** the job queue lives in the Next.js server process; finished
   results persist in `proofs/jobs/`; a job still running when the server stops is killed, not resumed.
 - **Dev tooling:** tools that `LD_PRELOAD` a Node addon into `next dev`, such as the Console

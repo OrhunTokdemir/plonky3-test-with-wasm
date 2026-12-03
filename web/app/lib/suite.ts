@@ -1,7 +1,7 @@
 // Security test suite runner: sets up whatever the selected tests need (election, honest ballots,
 // honest aggregate), runs each test, and grades it: PASS = the attack was rejected.
 
-import { AGG_SECONDS, proveSeconds } from "./estimates";
+import { aggSeconds, proveSeconds } from "./estimates";
 import { aggregate, ballotAttack, batchAttack, createElection, log, packageAttack, proveAll, receiptAttack, type Session } from "./stages";
 import { TESTS, type TestDef } from "./tests";
 import type { AttackRow, TestResult } from "./types";
@@ -26,12 +26,17 @@ export function resultKeys(ids: string[], circuit: boolean): string[] {
   return TESTS.filter((t) => ids.includes(t.id)).flatMap((t) => (t.group === "batch" && circuit && t.circuit ? [t.id, `${t.id}:circuit`] : [t.id]));
 }
 
-export function suiteSeconds(ids: string[], circuit: boolean, depth: number, workers: number, freshElection: boolean): number {
+/** The security tests' own election: 4 registered voters, 3 of them vote (an odd turnout, so groups of 2 give two groups). */
+export const SUITE_DEPTH = 2;
+export const SUITE_TURNOUT = 3;
+
+export function suiteSeconds(ids: string[], circuit: boolean, turnout: number, workers: number, freshElection: boolean): number {
   const sel = TESTS.filter((t) => ids.includes(t.id));
   let s = freshElection ? 2 : 0;
   for (const t of sel) s += t.estS + (t.group === "batch" && circuit && t.circuit ? t.estS : 0);
-  if (sel.some(needsVotes)) s += proveSeconds(depth, workers);
-  if (sel.some((t) => t.group === "aggregate" || t.group === "receipt")) s += (AGG_SECONDS[depth] ?? 400) + 3;
+  if (sel.some(needsVotes)) s += proveSeconds(turnout, workers);
+  // The honest aggregate of the test election: groups of 2, merged.
+  if (sel.some((t) => t.group === "aggregate" || t.group === "receipt")) s += (turnout <= SUITE_TURNOUT ? 150 : aggSeconds(turnout)) + 3;
   return s;
 }
 
@@ -78,8 +83,8 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
   try {
     // 1. Election.
     if (opts.fresh || !S.state.election) {
-      log(S, "attacks", "security tests: creating a fresh depth-1 test election");
-      await createElection(S, 1);
+      log(S, "attacks", `security tests: creating a fresh test election (${2 ** SUITE_DEPTH} registered voters, ${SUITE_TURNOUT} vote)`);
+      await createElection(S, SUITE_DEPTH, SUITE_TURNOUT);
     }
     const e = S.state.election!;
     out.depth = e.depth;
@@ -87,17 +92,17 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
 
     // 2. Voter-device package tests, then ballot tests that need no cast vote, against a voter
     //    who has not voted (if any).
-    const target = Array.from({ length: e.voters }, (_, v) => v).find((v) => !accepted().includes(v)) ?? 0;
+    const target = e.participants.find((v) => !accepted().includes(v)) ?? e.participants[0];
     for (const t of tests) if (t.group === "package" && !t.server) await run(t.id, () => packageAttack(S, t.kind, target));
     for (const t of tests) if (t.group === "ballot" && !t.afterVoting) await run(t.id, () => ballotAttack(S, t.kind, target));
 
     // 3. Honest ballots, if anything below needs them.
     const later = tests.filter(needsVotes);
-    if (later.length && accepted().length < e.voters) {
+    if (later.length && accepted().length < e.participants.length) {
       log(S, "attacks", "security tests: casting the honest ballots needed by the remaining tests");
       try {
         await proveAll(S, opts.workers, "roundrobin");
-        if (accepted().length < e.voters) throw new Error("not every honest ballot was accepted");
+        if (accepted().length < e.participants.length) throw new Error("not every honest ballot was accepted");
       } catch (err) {
         if (err instanceof CancelledError) throw err;
         fail(later, `prerequisite failed (honest ballots): ${errText(err)}`);
@@ -109,7 +114,7 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
     for (const t of tests) if (t.group === "package" && t.server) await run(t.id, () => packageAttack(S, t.kind, voted));
 
     // 4. Bad batches.
-    const k = e.voters > 1 ? 1 : 0;
+    const k = e.participants.length > 1 ? 1 : 0;
     for (const t of tests) {
       if (t.group !== "batch") continue;
       await run(t.id, () => batchAttack(S, t.kind, k, false));
@@ -125,7 +130,9 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
         log(S, "attacks", `security tests: building the honest aggregate${aggTests.length ? " and trying forged ones" : ""} (server job)`);
         out.running = "aggregate";
         notify();
-        res = await aggregate(S, { aggregateAttacks: aggTests.length > 0 });
+        // Small test election: groups of 2 so the group and merge checks have something to attack.
+        const small = e.participants.length <= 8;
+        res = await aggregate(S, { aggregateAttacks: aggTests.length > 0, maxGroupDepth: small ? 1 : undefined });
         out.running = null;
       } catch (err) {
         if (err instanceof CancelledError) throw err;
@@ -135,10 +142,12 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
       for (const t of aggTests) {
         if (t.group !== "aggregate") continue;
         const a = res.attacks?.find((x) => x.name.includes(t.match));
-        if (!a) done(t.id, { status: "error", detail: "the server returned no result for this check (rebuild the aggregator: npm run aggregator)", ms: 0 });
+        const oneGroup = (res.groups?.length ?? 1) < 2;
+        if (!a && t.groups && oneGroup) done(t.id, { status: "error", detail: "needs an aggregate of at least two groups (this one has one)", ms: 0 });
+        else if (!a) done(t.id, { status: "error", detail: "the server returned no result for this check (rebuild the aggregator: npm run aggregator)", ms: 0 });
         else done(t.id, { status: a.rejected ? "pass" : "fail", detail: `${a.name}: ${a.detail}`, ms: 0 });
       }
-      for (const t of rcTests) if (t.group === "receipt") await run(t.id, () => receiptAttack(S, t.kind, 0));
+      for (const t of rcTests) if (t.group === "receipt") await run(t.id, () => receiptAttack(S, t.kind, e.participants[0]));
     }
   } finally {
     out.running = null;

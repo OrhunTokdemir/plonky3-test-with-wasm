@@ -18,8 +18,10 @@ export type ElectionState = {
   registrarKey: number[];
   /** SHA-256 of `registrarKey` (hex): what the registrar publishes on a trusted channel. */
   fingerprint: string;
-  /** Each voter's Merkle path (`9 * depth` u32s), handed only to that voter. */
-  paths: number[][];
+  /** The voters who vote in this run (sorted voter indices, spread over the tree). */
+  participants: number[];
+  /** Merkle path (`9 * depth` u32s) of each participant, by voter index; handed only to that voter. */
+  paths: Record<number, number[]>;
   setupMs: number;
   createdAt: number;
 };
@@ -40,31 +42,62 @@ export type BallotsState = {
   tally: number[];
 };
 
+/** One row of the group-size sweep: one election of `2^depth` voters, all voting, in one group. */
 export type SweepRow = {
   depth: number; voters: number; proveWallMs: number; aggregateMs: number; deriveMs: number; verifyMs: number; jobMs: number;
   proofBytes: number; peakRssKb?: number; verify: string;
+  /** Peak RAM per stage (KiB). */
+  ram?: AggRam;
 };
 
 export type TestStatus = "pass" | "fail" | "error" | "running" | "skipped";
 export type TestResult = { status: TestStatus; detail: string; ms: number; at: number };
 
-export type BenchRow = { label: string; workers: number; ballots: number; wallMs: number; proofsPerSec: number; proveAvgMs: number; verifyAvgMs: number };
+export type BenchRow = {
+  label: string; workers: number; ballots: number; wallMs: number; proofsPerSec: number; proveAvgMs: number; verifyAvgMs: number;
+  /** Tree depth of the throwaway election (older reports lack it) and its setup time. */
+  depth?: number; setupMs?: number;
+};
+
+/** Peak RAM of each aggregation stage, KiB (Linux only). */
+export type AggRam = { proveKb?: number; mergeKb?: number; deriveKb?: number; verifyKb?: number; mergeVerifyKb?: number };
+export type AggGroup = { statement: number[]; ballots: number; proofFile: string; proofBytes: number; proveMs: number; resumed: boolean };
+export type AggMergeNode = { statement: number[]; proofFile: string; proofBytes: number };
 
 /** Native aggregator output (src/bin/aggregator.rs). */
 export type AggResult = {
   ok: boolean;
   depth: number;
+  /** Ballots aggregated. Older results lack it (then all `2^depth`). */
+  turnout?: number;
+  /** Group size `2^groupDepth`; number of groups = groups.length. */
+  groupDepth?: number;
+  parallel?: number;
+  merge?: boolean;
+  budgetGb?: number;
+  /** Building the group circuit and proving every group (wall time). */
   aggregateMs: number;
+  buildMs?: number;
   deriveMs: number;
   verifyMs: number;
   peakRssKb?: number;
+  ram?: AggRam;
   verify: string;
+  groups?: AggGroup[];
+  /** `levels[0]` are the merges of groups; the last level holds the single root proof. */
+  merged?: { levels: AggMergeNode[][]; mergeMs: number; deriveVerifyMs: number; verify: string };
   proofBytes: number;
   proofFile: string;
+  proofDir?: string;
   ballotDir: string;
   ballotFiles: string[];
   statement: number[];
+  /** Receipt path of request ballot i, in its group's receipt tree. */
   receipts: number[][];
+  /** Group of request ballot i. */
+  receiptGroups?: number[];
+  /** Receipt roots of the groups, in order; they fold to the statement's receipt commitment. */
+  groupRoots?: number[][];
   attacks?: { name: string; rejected: boolean; detail: string }[];
 };
 
@@ -132,8 +165,18 @@ export type ServerInfo = {
   gitCommit: string | null;
 };
 
-// Aggregate statement layout (see `agg_pv` in src/aggregate.rs).
-export const AGG_PV = { ELIGIBILITY_ROOT: 0, ELECTION_ID: 8, RECEIPT_ROOT: 9, TALLY: 17 } as const;
+// Aggregate statement layout (see `agg_pv` in src/aggregate.rs): [initial state, final state, count],
+// a state being key[2] ‖ root[8] ‖ election id ‖ tally[3] ‖ receipt commitment[8].
+export const AGG_PV = { KEY: 0, ROOT: 2, ELECTION_ID: 10, TALLY: 11, ACC: 14, STATE: 22, FINAL: 22, COUNT: 44, LEN: 45 } as const;
+const fin = (st: number[], at: number, n: number) => st.slice(AGG_PV.FINAL + at, AGG_PV.FINAL + at + n);
+/** Readable parts of an election statement (its final state; the initial tally is 0). */
+export const statementParts = (st: number[]) => ({
+  root: fin(st, AGG_PV.ROOT, 8),
+  electionId: st[AGG_PV.FINAL + AGG_PV.ELECTION_ID],
+  tally: fin(st, AGG_PV.TALLY, 3),
+  commitment: fin(st, AGG_PV.ACC, 8),
+  count: st[AGG_PV.COUNT],
+});
 export const NUM_CANDIDATES = 3;
 /** BabyBear modulus: every u32 handed to wasm/JSON must be below it. */
 export const FIELD_P = 2013265921;

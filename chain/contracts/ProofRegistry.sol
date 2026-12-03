@@ -10,13 +10,15 @@ pragma solidity ^0.8.28;
 /// at registration, reassembles them and checks size and keccak256, so a stored entry is
 /// guaranteed to point at exactly the committed bytes.
 ///
-/// Receipt root encoding: 8 BabyBear u32 limbs, big-endian, concatenated into a bytes32
+/// Receipt root encoding: the aggregate's receipt commitment (a hash chain over the receipt roots
+/// of all ballot groups), 8 BabyBear u32 limbs, big-endian, concatenated into a bytes32
 /// (identical to the hex in `proofs/aggregate-<hex>.bin`).
 contract ProofRegistry {
-    /// Length of the aggregate public statement (`agg_pv::LEN`).
-    uint256 public constant STATEMENT_LEN = 20;
-    /// `agg_pv::RECEIPT_ROOT`: receipt root limbs live at statement[9..17].
-    uint256 public constant RECEIPT_ROOT_AT = 9;
+    /// Length of the aggregate public statement (`agg_pv::LEN`): [initial state (22),
+    /// final state (22), ballot count].
+    uint256 public constant STATEMENT_LEN = 45;
+    /// `agg_pv::FINAL + agg_pv::ACC`: the receipt commitment limbs live at statement[36..44].
+    uint256 public constant RECEIPT_ROOT_AT = 36;
     /// BabyBear modulus; every statement limb must be canonical (< P).
     uint32 public constant BABYBEAR_P = 2013265921;
 
@@ -27,7 +29,7 @@ contract ProofRegistry {
         bool hasStatement;
         bytes32 dataHash;
         address[] chunks;
-        uint32[20] statement;
+        uint32[45] statement;
     }
 
     mapping(bytes32 => Entry) internal entries;
@@ -53,7 +55,7 @@ contract ProofRegistry {
         address[] calldata chunks,
         uint32 size,
         bytes32 dataHash,
-        uint32[20] calldata statement,
+        uint32[45] calldata statement,
         bool hasStatement
     ) external {
         if (root == bytes32(0)) revert ZeroRoot();
@@ -103,7 +105,7 @@ contract ProofRegistry {
             bool hasStatement,
             bytes32 dataHash,
             address[] memory chunks,
-            uint32[20] memory statement
+            uint32[45] memory statement
         )
     {
         Entry storage e = entries[root];
@@ -119,8 +121,8 @@ contract ProofRegistry {
         return roots.length;
     }
 
-    /// Pack statement[9..17] big-endian into a bytes32.
-    function statementRoot(uint32[20] calldata statement) public pure returns (bytes32) {
+    /// Pack statement[36..44] big-endian into a bytes32.
+    function statementRoot(uint32[45] calldata statement) public pure returns (bytes32) {
         uint256 acc;
         for (uint256 i = 0; i < 8; i++) {
             acc = (acc << 32) | statement[RECEIPT_ROOT_AT + i];

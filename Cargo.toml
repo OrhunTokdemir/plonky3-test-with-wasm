@@ -49,8 +49,17 @@ serde_json = { version = "1", optional = true }
 name = "aggregator"
 required-features = ["aggregation"]
 
+[[bin]]
+name = "verify-election"
+path = "src/bin/verify_election.rs"
+required-features = ["aggregation"]
+
 [[test]]
 name = "aggregation"
+required-features = ["aggregation"]
+
+[[test]]
+name = "groups"
 required-features = ["aggregation"]
 
 # Recursion is unusably slow without optimizations.

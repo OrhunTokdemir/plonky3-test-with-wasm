@@ -46,19 +46,22 @@ contract ProofRegistryTest {
         }
     }
 
-    function statementFor(bytes32 root) internal pure returns (uint32[20] memory s) {
-        s[0] = 1;
-        s[8] = 42; // election id
+    function statementFor(bytes32 root) internal pure returns (uint32[45] memory s) {
+        // Final state at 22: key[2], eligibility root[8] at 24, election id at 32, tally[3] at 33,
+        // receipt commitment[8] at 36; ballot count at 44.
+        s[24] = 1;
+        s[32] = 42; // election id
+        s[33] = 3;
+        s[34] = 5;
+        s[35] = 0;
         for (uint256 i = 0; i < 8; i++) {
-            s[9 + i] = uint32(uint256(root) >> (32 * (7 - i)));
+            s[36 + i] = uint32(uint256(root) >> (32 * (7 - i)));
         }
-        s[17] = 3;
-        s[18] = 5;
-        s[19] = 0;
+        s[44] = 8;
     }
 
     bytes32 constant ROOT = 0x17acfb1d10c835bb1b8b005e618e066f5b0792b64526674b1a36561f7400f697;
-    uint32[20] empty;
+    uint32[45] empty;
 
     // ---- tests ----
 
@@ -68,9 +71,9 @@ contract ProofRegistryTest {
         require(chunks.length == 3, "chunk count");
         reg.register(ROOT, chunks, uint32(data.length), keccak256(data), statementFor(ROOT), true);
         require(keccak256(reg.read(ROOT)) == keccak256(data), "read mismatch");
-        (,, uint32 size, bool hasS, bytes32 h, address[] memory got, uint32[20] memory s) = reg.getEntry(ROOT);
+        (,, uint32 size, bool hasS, bytes32 h, address[] memory got, uint32[45] memory s) = reg.getEntry(ROOT);
         require(size == data.length && hasS && h == keccak256(data) && got.length == 3, "entry");
-        require(s[8] == 42, "statement");
+        require(s[32] == 42, "statement");
         require(reg.isRegistered(ROOT) && reg.rootCount() == 1, "index");
     }
 
@@ -115,7 +118,7 @@ contract ProofRegistryTest {
     function testStatementRootMismatchReverts() public {
         bytes memory data = pseudo(1000, 6);
         address[] memory chunks = store(data);
-        uint32[20] memory s = statementFor(bytes32(uint256(ROOT) ^ 1));
+        uint32[45] memory s = statementFor(bytes32(uint256(ROOT) ^ 1));
         try reg.register(ROOT, chunks, 1000, keccak256(data), s, true) {
             revert("expected revert");
         } catch (bytes memory err) {
@@ -126,8 +129,8 @@ contract ProofRegistryTest {
     function testNonCanonicalStatementReverts() public {
         bytes memory data = pseudo(1000, 7);
         address[] memory chunks = store(data);
-        uint32[20] memory s = statementFor(ROOT);
-        s[17] = 2013265921;
+        uint32[45] memory s = statementFor(ROOT);
+        s[33] = 2013265921;
         try reg.register(ROOT, chunks, 1000, keccak256(data), s, true) {
             revert("expected revert");
         } catch (bytes memory err) {

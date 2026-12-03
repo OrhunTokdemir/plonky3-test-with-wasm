@@ -22,9 +22,9 @@ export function ReceiptsStep({ st, verdict, onReceipts, onReports, busy }: {
         where="Your browser, in a fresh worker that plays the voter's own device"
         time="Well under a second"
       >
-        Each voter receives a <Term k="receipt">receipt</Term>: a short Merkle path. With it, the voter checks that exactly their own (
-        <Term k="nullifier">nullifier</Term>, vote) is inside the aggregate&apos;s <Term k="receiptRoot">receipt root</Term>. This ran
-        automatically after the aggregate was built.
+        Each voter receives a <Term k="receipt">receipt</Term>: a short Merkle path in their group and the group number. With it, the voter checks
+        that exactly their own (<Term k="nullifier">nullifier</Term>, vote) is under their group&apos;s <Term k="receiptRoot">receipt root</Term>,
+        and that the published group roots hash to the receipt commitment inside the proof. This ran automatically after the aggregate was built.
       </Explainer>
 
       <div className="actions">
@@ -40,6 +40,8 @@ export function ReceiptsStep({ st, verdict, onReceipts, onReports, busy }: {
           <p className="summary-line">
             <b>{rc.filter((x) => x.ok).length} of {rc.length}</b> voters found their own ballot in the aggregate.
           </p>
+          <details className="advanced" open={rc.length <= 64 || undefined}>
+          <summary>Receipt check of each voter{rc.length > 64 ? " (folded: many rows)" : ""}</summary>
           <div className="table-scroll">
             <table className="grid">
               <thead>
@@ -62,6 +64,7 @@ export function ReceiptsStep({ st, verdict, onReceipts, onReports, busy }: {
               </tbody>
             </table>
           </div>
+          </details>
         </>
       )}
 

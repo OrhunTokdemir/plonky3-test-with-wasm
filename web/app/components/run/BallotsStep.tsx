@@ -8,6 +8,9 @@ import { Explainer, Status } from "../Explainer";
 import { Term } from "../Term";
 import { Spinner } from "../ui";
 
+/** Above this many voters the ballot table starts folded. */
+const TABLE_OPEN_MAX = 64;
+
 export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setPattern, onProve, busy }: {
   st: AppState;
   workers: number;
@@ -24,7 +27,8 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
   const accepted = rows.filter((r) => r.result === "Ok(())").length;
   const rootOk = rows.filter((r) => r.rootCheck === "Ok(())").length;
   const refused = rows.filter((r) => r.rootCheck && r.rootCheck !== "Ok(())");
-  const remaining = e.voters - accepted;
+  const n = e.participants.length;
+  const remaining = n - accepted;
   const prove = stats(rows.map((r) => r.proveMs));
   const verify = stats(rows.map((r) => r.verifyMs));
   const kib = stats(rows.map((r) => r.kib));
@@ -33,7 +37,7 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
       <Explainer
         proves={<>Each accepted voter is on the list and votes only once, yet nobody learns which voter cast which ballot (the <Term k="nullifier">nullifier</Term> is unlinkable to the voter).</>}
         where={`Your browser: ${workers} Web Worker${workers === 1 ? "" : "s"} prove in parallel, a separate worker acts as the ballot box`}
-        time={fmtEstimate(proveSeconds(e.depth, workers))}
+        time={fmtEstimate(proveSeconds(remaining || n, workers))}
       >
         First, each voter&apos;s device checks its <Term k="electionPackage">election package</Term>: the{" "}
         <Term k="registrarKey">registrar key</Term> matches the published <Term k="fingerprint">fingerprint</Term>, the ML-DSA-65 signature matches
@@ -45,7 +49,7 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
 
       <div className="actions">
         <button className="btn primary big" disabled={busy || remaining === 0} onClick={onProve}>
-          {remaining === 0 ? "All ballots accepted ✓" : accepted === 0 ? `Prove and submit ${e.voters} ballots` : `Prove the remaining ${remaining} ballots`}
+          {remaining === 0 ? "All ballots accepted ✓" : accepted === 0 ? `Prove and submit ${n} ballots` : `Prove the remaining ${remaining} ballots`}
         </button>
       </div>
       <details className="advanced">
@@ -71,7 +75,7 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
         <>
           <h3>Result</h3>
           <p className="summary-line">
-            <b>{accepted} of {e.voters}</b> ballots accepted
+            <b>{accepted} of {n}</b> ballots accepted{n < e.voters && <> ({e.voters.toLocaleString("en")} registered)</>}
             {b.wallMs != null && rows.length > 0 && <> in {fmtMs(b.wallMs)} ({((rows.length / b.wallMs) * 1000).toFixed(2)} proofs per second on {b.workers} worker{b.workers === 1 ? "" : "s"})</>}.
             {b.tally.length > 0 && <> Tally so far: {b.tally.map((n, c) => `candidate ${c}: ${n}`).join(", ")}.</>}
           </p>
@@ -89,6 +93,8 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
               Proving took {fmtMs(prove.avg)} on average (fastest {fmtMs(prove.min)}, slowest {fmtMs(prove.max)}); verifying {fmtMs(verify?.avg)}; each proof is {kib?.avg.toFixed(1)} KiB.
             </p>
           )}
+          <details className="advanced" open={n <= TABLE_OPEN_MAX || undefined}>
+          <summary>Ballots of the {n} voters who vote{n > TABLE_OPEN_MAX ? " (folded: many rows)" : ""}</summary>
           <div className="table-scroll">
             <table className="grid">
               <thead>
@@ -104,7 +110,7 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
                 </tr>
               </thead>
               <tbody>
-                {Array.from({ length: e.voters }, (_, i) => {
+                {e.participants.map((i) => {
                   const r = b.rows[i];
                   if (!r)
                     return (
@@ -129,6 +135,7 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
               </tbody>
             </table>
           </div>
+          </details>
         </>
       ) : null}
     </>

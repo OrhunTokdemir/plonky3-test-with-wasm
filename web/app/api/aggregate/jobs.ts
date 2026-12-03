@@ -11,7 +11,7 @@
 // No heavy aggregation may outlive its purpose. A job is killed
 // - on request: `cancelJob` (DELETE /api/aggregate/<id>, or the page's beacon when it closes);
 // - when nobody watches it: no status poll for WATCH_TIMEOUT_MS, unless the job is `keepAlive`;
-// - at its deadline: max(10 min, 4 x the expected time for its depth), extendable or removable;
+// - at its deadline: max(10 min, 4 x the expected time for its ballots), extendable or removable;
 // - when this server stops: SIGINT/SIGTERM/exit hooks below kill every child;
 // - when this server dies hard (kill -9, crash): the aggregator's own parent watchdog exits.
 
@@ -20,6 +20,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { aggSeconds } from "../../lib/estimates";
 
 export const REPO = path.resolve(process.cwd(), "..");
 export const BIN = path.join(REPO, "target", "release", process.platform === "win32" ? "aggregator.exe" : "aggregator");
@@ -31,13 +32,11 @@ export type JobStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
 /** A job nobody has polled for this long is killed (unless `keepAlive`). */
 export const WATCH_TIMEOUT_MS = 60_000;
-/** Expected aggregation seconds per depth (mirrors web/app/lib/estimates.ts AGG_SECONDS). */
-const EXPECTED_S: Record<number, number> = { 1: 30, 2: 60, 3: 130, 4: 200, 5: 400 };
 /** Default time limit: max(10 min, 4 x expected), or `AGGREGATOR_TIME_LIMIT_S` seconds if set (e.g. on a slow machine). */
-export function defaultLimitMs(depth: number): number {
+export function defaultLimitMs(ballots: number, budgetGb?: number): number {
   const env = Number(process.env.AGGREGATOR_TIME_LIMIT_S);
   if (Number.isFinite(env) && env > 0) return env * 1000;
-  return Math.max(10 * 60_000, 4 * (EXPECTED_S[depth] ?? 400) * 1000);
+  return Math.max(10 * 60_000, 4 * aggSeconds(ballots, budgetGb) * 1000);
 }
 export type Job = {
   id: string;
@@ -66,6 +65,8 @@ export type Job = {
   lastPolledAt: number;
   /** Why it was stopped, once cancelled. */
   cancelReason?: string;
+  /** Job whose checkpoint folder (finished group proofs) this job reuses; its own id if none. */
+  checkpointOf: string;
 };
 
 type Store = {
@@ -76,16 +77,24 @@ const g = globalThis as typeof globalThis & { __aggregateJobs?: Store };
 const store: Store = (g.__aggregateJobs ??= { jobs: new Map(), bodies: new Map(), queue: [], running: false, children: new Map() });
 store.children ??= new Map();
 
-/** Queue an aggregation request (already validated) and return its job. */
-export function startJob(body: string, depth: number, ballots: number, keepAlive = false): Job {
+/**
+ * Queue an aggregation request (already validated, without `checkpointDir`) and return its job.
+ * Finished group proofs are saved under `proofs/jobs/<id>/groups/`; with `resumeOf` the folder of
+ * that earlier job is used, so its finished groups are reused (the aggregator re-verifies them
+ * and ignores any that do not match these ballots).
+ */
+export function startJob(body: string, depth: number, ballots: number, keepAlive = false, resumeOf?: string, budgetGb?: number): Job {
   ensureSafety();
   const now = Date.now();
+  const id = randomUUID();
+  const checkpointOf = resumeOf && ID_RE.test(resumeOf) ? resumeOf : id;
   const job: Job = {
-    id: randomUUID(), depth, ballots, status: "queued", stage: "queued", stages: [], log: [], createdAt: now,
-    limitMs: defaultLimitMs(depth), keepAlive, lastPolledAt: now,
+    id, depth, ballots, status: "queued", stage: "queued", stages: [], log: [], createdAt: now,
+    limitMs: defaultLimitMs(ballots, budgetGb), keepAlive, lastPolledAt: now, checkpointOf,
   };
+  const withCheckpoint = body.replace(/\}\s*$/, `,"checkpointDir":${JSON.stringify(`proofs/jobs/${checkpointOf}/groups`)}}`);
   store.jobs.set(job.id, job);
-  store.bodies.set(job.id, body);
+  store.bodies.set(job.id, withCheckpoint);
   store.queue.push(job.id);
   updateQueuePositions();
   void pump();

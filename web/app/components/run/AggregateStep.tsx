@@ -1,8 +1,9 @@
 "use client";
 
-import { AGG_RAM_GB, AGG_SECONDS, fmtEstimate } from "../../lib/estimates";
+import type { ReactNode } from "react";
+import { aggPlan, fmtEstimate, planText } from "../../lib/estimates";
 import { clock, fmtBytes, fmtMs, hexDigest } from "../../lib/format";
-import { AGG_PV, NUM_CANDIDATES, type AppState, type JobState } from "../../lib/types";
+import { NUM_CANDIDATES, statementParts, type AppState, type JobState } from "../../lib/types";
 import { Explainer, Status } from "../Explainer";
 import { Term } from "../Term";
 import { CopyButton, KV, Spinner, useTicker } from "../ui";
@@ -53,22 +54,37 @@ export function StageTable({ job }: { job: JobState }) {
   );
 }
 
-export function AggregateStep({ st, onAggregate, onResume, busy }: { st: AppState; onAggregate: () => void; onResume: () => void; busy: boolean }) {
+export function AggregateStep({ st, agg, cores, onAggregate, onResume, onRestart, busy }: {
+  st: AppState;
+  agg: { budgetGb: number; merge: boolean };
+  cores: number;
+  onAggregate: () => void;
+  onResume: () => void;
+  onRestart: () => void;
+  busy: boolean;
+}) {
   const e = st.election;
   const a = st.agg;
   const r = a?.result;
-  const tally = r?.statement.slice(AGG_PV.TALLY, AGG_PV.TALLY + NUM_CANDIDATES);
-  const depth = e?.depth ?? r?.depth ?? 3;
+  const turnout = e?.participants.length ?? r?.turnout ?? r?.receipts.length ?? 1;
+  const plan = aggPlan(turnout, agg.budgetGb, cores, agg.merge);
+  const parts = r ? statementParts(r.statement) : undefined;
+  const tally = parts?.tally.slice(0, NUM_CANDIDATES);
+  const accepted = e ? Object.values(st.ballots.rows).filter((x) => x.result === "Ok(())").length : undefined;
+  const failed = a && !r && !busy && (a.status === "error" || a.status === "cancelled");
+  const groups = r?.groups ?? [];
+  const verifyCmd = r?.proofDir ? `cargo run --release --bin verify-election -- ${r.proofDir}` : undefined;
   return (
     <>
       <Explainer
-        proves={<>All {2 ** depth} ballots were valid, came from this voter list and this election, no nullifier appears twice, and the <Term k="tally">tally</Term> is their exact sum. Anyone can check this with an independently derived <Term k="verifierKey">verifier key</Term>.</>}
+        proves={<>All {turnout.toLocaleString("en")} ballots were valid, came from this voter list and this election, no <Term k="nullifier">nullifier</Term> appears twice (inside a group or across groups), and the <Term k="tally">tally</Term> is their exact sum. Anyone can check this with independently derived <Term k="verifierKey">verifier keys</Term>.</>}
         where="The server, natively (far too heavy for a browser); this page only starts the job and watches it"
-        time={`${fmtEstimate(AGG_SECONDS[depth] ?? 400)}, up to ${AGG_RAM_GB[depth]} GB of server memory`}
+        time={`${fmtEstimate(plan.seconds)}, peak ≈${plan.ramGb.toFixed(1)} GB of server memory (${planText(plan)})`}
       >
-        All ballot proofs are sent to the server, which verifies them <i>inside</i> a recursive proof and produces one{" "}
-        <Term k="aggregate">aggregate proof</Term>. It states the voter-list root, the election id, a{" "}
-        <Term k="receiptRoot">receipt root</Term> over every counted (nullifier, vote), and the tally. A second, independent verifier then checks it.
+        All ballot proofs are sent to the server. It sorts them by nullifier and splits them into <Term k="group">groups</Term>; each group proof
+        verifies its ballots <i>inside</i> a recursive proof. The group proofs are then <Term k="merge">merged</Term> pairwise into one{" "}
+        <Term k="aggregate">aggregate proof</Term>. It states the voter-list root, the election id, the ballot count, a receipt commitment over every
+        counted (nullifier, vote), and the tally. A second, independent verifier then checks every proof.
       </Explainer>
 
       <div className="actions">
@@ -78,6 +94,11 @@ export function AggregateStep({ st, onAggregate, onResume, busy }: { st: AppStat
         {a && !r && !busy && (
           <button className="btn" onClick={onResume} title="Check on the same server job again (it keeps running on the server)">
             Resume watching the job
+          </button>
+        )}
+        {failed && (
+          <button className="btn" onClick={onRestart} title="Start a new server job that reuses the group proofs this job already finished (they are re-verified)">
+            Restart, reusing finished groups
           </button>
         )}
       </div>
@@ -90,31 +111,102 @@ export function AggregateStep({ st, onAggregate, onResume, busy }: { st: AppStat
         </>
       )}
 
-      {r && (
+      {r && parts && (
         <>
           <h3>Result</h3>
           <p className="summary-line">
-            {r.verify === "Ok(())" ? <Status kind="pass">Verified ✓</Status> : <Status kind="fail">Not verified ✗</Status>} {r.receipts.length} ballots → one proof of {fmtBytes(r.proofBytes)}, built in{" "}
-            {fmtMs(r.aggregateMs)}.
+            {r.verify === "Ok(())" ? <Status kind="pass">Verified ✓</Status> : <Status kind="fail">Not verified ✗</Status>} {parts.count.toLocaleString("en")} ballots →{" "}
+            {groups.length > 1 ? `${groups.length} group proofs${r.merged ? " → one merged proof" : ""}` : "one proof"} of {fmtBytes(r.proofBytes)}, built in{" "}
+            {fmtMs(r.aggregateMs + (r.merged?.mergeMs ?? 0))}.
           </p>
           <KV
             rows={[
-              ["Independent verification", `${r.verify} (key derived in ${fmtMs(r.deriveMs)}, verified in ${fmtMs(r.verifyMs)})`],
-              ["Server peak memory", r.peakRssKb ? fmtBytes(r.peakRssKb * 1024) : "–"],
+              ["Independent verification", `${r.verify} (group key derived in ${fmtMs(r.deriveMs)}, ${groups.length || 1} group proof(s) verified in ${fmtMs(r.verifyMs)})`],
+              ...(r.merged ? [["Merge tree", `${r.merged.verify} (${r.merged.levels.length} level(s); keys rebuilt and every merged proof checked in ${fmtMs(r.merged.deriveVerifyMs)})`] as [string, string]] : []),
+              ["Server peak memory", r.peakRssKb ? `${fmtBytes(r.peakRssKb * 1024)}${r.ram ? ` (prove ${kb(r.ram.proveKb)}, merge ${kb(r.ram.mergeKb)}, derive ${kb(r.ram.deriveKb)}, verify ${kb(r.ram.verifyKb)}, merge verify ${kb(r.ram.mergeVerifyKb)})` : ""}` : "–"],
+              [
+                "Ballot count in the proof",
+                `${parts.count}${accepted !== undefined ? (accepted === parts.count ? " (matches the ballot box ✓)" : ` (ballot box accepted ${accepted} ✗)`) : ""}`,
+              ],
               [
                 "Tally in the proof",
                 tally!
                   .map((n, c) => `candidate ${c}: ${n}${a.ballotBoxTally.length && a.ballotBoxTally[c] !== n ? ` (ballot box says ${a.ballotBoxTally[c]}!)` : ""}`)
                   .join(" · ") + (a.ballotBoxTally.length && tally!.every((n, c) => n === a.ballotBoxTally[c]) ? " (matches the ballot box)" : ""),
               ],
-              ["Election id", r.statement[AGG_PV.ELECTION_ID]],
-              ["Voter-list root", <span key="e" className="mono wrap small">{hexDigest(r.statement.slice(0, 8))}</span>],
-              ["Receipt root", <span key="rr" className="mono wrap small">{hexDigest(r.statement.slice(AGG_PV.RECEIPT_ROOT, AGG_PV.RECEIPT_ROOT + 8))}</span>],
-              ["Saved files", <span key="f" className="mono small">{r.proofFile} and {r.ballotFiles.length} ballots in {r.ballotDir}/</span>],
+              ["Election id", parts.electionId],
+              ["Voter-list root", <span key="e" className="mono wrap small">{hexDigest(parts.root)}</span>],
+              ["Receipt commitment", <span key="rr" className="mono wrap small">{hexDigest(parts.commitment)}</span>],
+              ["Saved files", <span key="f" className="mono small">{r.proofDir ? `${r.proofDir}/ (election.json, group and merge proofs)` : ""}{r.proofFile ? `, final proof ${r.proofFile}` : ""}, {r.ballotFiles.length} ballots in {r.ballotDir}/</span>],
+              ...(verifyCmd ? [["Verify it yourself", <span key="v" className="mono small wrap">{verifyCmd} <CopyButton text={verifyCmd} /></span>] as [string, ReactNode]] : []),
             ]}
           />
+          {groups.length > 0 && (
+            <details className="advanced" open={groups.length <= 8 || undefined}>
+              <summary>
+                {groups.length} group proof{groups.length === 1 ? "" : "s"} ({2 ** (r.groupDepth ?? 0)} slots each{r.parallel && r.parallel > 1 ? `, ${r.parallel} proven at once` : ""})
+              </summary>
+              <div className="table-scroll">
+                <table className="grid">
+                  <thead>
+                    <tr>
+                      <th className="num">group</th>
+                      <th className="num">ballots</th>
+                      <th className="num">tally after</th>
+                      <th className="num">prove time</th>
+                      <th className="num">proof size</th>
+                      <th>source</th>
+                      <th>file</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {groups.map((g, i) => (
+                      <tr key={i}>
+                        <td className="num">{i}</td>
+                        <td className="num">{g.ballots}</td>
+                        <td className="num">{statementParts(g.statement).tally.join(" / ")}</td>
+                        <td className="num">{g.resumed ? "–" : fmtMs(g.proveMs)}</td>
+                        <td className="num">{fmtBytes(g.proofBytes)}</td>
+                        <td>{g.resumed ? "reused from checkpoint" : "proven"}</td>
+                        <td className="mono small">{g.proofFile}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
+          {r.merged && (
+            <details className="advanced">
+              <summary>Merge tree: {[groups.length, ...r.merged.levels.map((l) => l.length)].join(" → ")}</summary>
+              <div className="table-scroll">
+                <table className="grid">
+                  <thead>
+                    <tr>
+                      <th className="num">level</th>
+                      <th className="num">proofs</th>
+                      <th className="num">ballots per proof</th>
+                      <th className="num">total size</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {r.merged.levels.map((l, i) => (
+                      <tr key={i}>
+                        <td className="num">{i + 1}</td>
+                        <td className="num">{l.length}</td>
+                        <td className="num">{l.map((n) => statementParts(n.statement).count).join(", ")}</td>
+                        <td className="num">{fmtBytes(l.reduce((s, n) => s + n.proofBytes, 0))}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
         </>
       )}
     </>
   );
 }
+
+const kb = (x?: number) => (x ? fmtBytes(x * 1024) : "–");

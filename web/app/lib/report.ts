@@ -6,7 +6,7 @@ import { fmtBytes, fmtMs, hexDigest, stamp, stats, type Stats } from "./format";
 import { GLOSSARY } from "./glossary";
 import type { SuiteState } from "./suite";
 import { TESTS } from "./tests";
-import { AGG_PV, NUM_CANDIDATES, type AppState, type AttackStage, type BenchRow, type ServerInfo, type SweepRow, type TestStatus } from "./types";
+import { NUM_CANDIDATES, statementParts, type AggRam, type AppState, type AttackStage, type BenchRow, type ServerInfo, type SweepRow, type TestStatus } from "./types";
 import { verdict as computeVerdict } from "./verdict";
 
 export const REPORT_SCHEMA = "voter-stark-report/v1";
@@ -37,6 +37,9 @@ export type SuiteReport = {
 
 export type AttackReport = { stage: AttackStage; attack: string; expected: string; rejected: boolean | null; result: string; at: string };
 
+/** Leaves kept in a report (a depth-16 voter list has 65 536; reports live in localStorage). */
+const REPORT_LEAVES = 1024;
+
 export type Report = {
   schema: typeof REPORT_SCHEMA;
   id: string;
@@ -44,7 +47,8 @@ export type Report = {
   source: "local" | "imported";
   fileName?: string;
   kind: "run" | "loaded";
-  settings: { depth: number; voters: number; workers: number; baseline?: boolean };
+  /** `voters` = registered voters; `turnout` = ballots cast (older reports: all voters). */
+  settings: { depth: number; voters: number; workers: number; baseline?: boolean; turnout?: number };
   deviceNotes?: string;
   server?: ServerInfo;
   outcome: "passed" | "failed" | "incomplete";
@@ -69,8 +73,17 @@ export type Report = {
     verify?: string;
     electionId?: number;
     eligibilityRoot?: string;
+    /** Receipt root (one group) or receipt commitment over all group roots (newer reports). */
     receiptRoot?: string;
     tally?: number[];
+    ballotCount?: number;
+    groups?: number;
+    groupSize?: number;
+    parallel?: number;
+    mergeLevels?: number;
+    mergeMs?: number;
+    mergeVerify?: string;
+    ram?: AggRam;
     ballotBoxTally: number[];
     proofFile?: string;
     ballotDir?: string;
@@ -114,6 +127,7 @@ export function buildReport(
     const r = a.result;
     const t0 = a.startedAt ?? a.stages[0]?.at ?? 0;
     const end = a.finishedAt ?? Date.now();
+    const sp = r ? statementParts(r.statement) : undefined;
     aggregation = {
       jobId: a.jobId,
       status: a.status,
@@ -123,10 +137,10 @@ export function buildReport(
       ...(r
         ? {
             aggregateMs: r.aggregateMs, deriveMs: r.deriveMs, verifyMs: r.verifyMs, proofBytes: r.proofBytes, peakRssKb: r.peakRssKb,
-            verify: r.verify, electionId: r.statement[AGG_PV.ELECTION_ID],
-            eligibilityRoot: hexDigest(r.statement.slice(AGG_PV.ELIGIBILITY_ROOT, AGG_PV.ELIGIBILITY_ROOT + 8)),
-            receiptRoot: hexDigest(r.statement.slice(AGG_PV.RECEIPT_ROOT, AGG_PV.RECEIPT_ROOT + 8)),
-            tally: r.statement.slice(AGG_PV.TALLY, AGG_PV.TALLY + NUM_CANDIDATES), proofFile: r.proofFile, ballotDir: r.ballotDir,
+            verify: r.verify, electionId: sp!.electionId, eligibilityRoot: hexDigest(sp!.root), receiptRoot: hexDigest(sp!.commitment),
+            tally: sp!.tally.slice(0, NUM_CANDIDATES), proofFile: r.proofFile, ballotDir: r.ballotDir, ballotCount: sp!.count,
+            groups: r.groups?.length, groupSize: r.groupDepth != null ? 2 ** r.groupDepth : undefined, parallel: r.parallel,
+            mergeLevels: r.merged?.levels.length, mergeMs: r.merged?.mergeMs, mergeVerify: r.merged?.verify, ram: r.ram,
           }
         : {}),
     };
@@ -147,7 +161,7 @@ export function buildReport(
   const status = (done: boolean, started: boolean) => (done ? "done" : started ? "partial" : "not run");
   const steps: Report["steps"] = [
     { step: "1 Setup (Merkle tree + signed root)", status: status(!!e, false), durationMs: e?.setupMs ?? null },
-    { step: "2 Ballots (prove + verify)", status: status(!!e && accepted === e.voters, rows.length > 0), durationMs: b.wallMs ?? null },
+    { step: "2 Ballots (prove + verify)", status: status(!!e && accepted === e.participants.length, rows.length > 0), durationMs: b.wallMs ?? null },
     { step: "3 Aggregation (server job)", status: st.agg ? (st.agg.result ? "done" : st.agg.status) : "not run", durationMs: aggregation?.totalMs ?? null, ...(st.agg?.error ? { error: st.agg.error } : {}) },
     { step: "4 Receipts", status: receipts ? status(receipts.checked === receipts.rows.length, true) : "not run", durationMs: receipts ? receipts.rows.reduce((s, r) => s + r.ms, 0) : null },
   ];
@@ -165,12 +179,15 @@ export function buildReport(
     createdAt: new Date(e?.createdAt ?? Date.now()).toISOString(),
     source: "local",
     kind: st.agg?.loaded ? "loaded" : "run",
-    settings: { depth: e?.depth ?? st.agg?.result?.depth ?? 0, voters: e?.voters ?? st.agg?.result?.receipts.length ?? 0, workers: b.workers },
+    settings: {
+      depth: e?.depth ?? st.agg?.result?.depth ?? 0, voters: e?.voters ?? st.agg?.result?.receipts.length ?? 0, workers: b.workers,
+      turnout: e?.participants.length ?? st.agg?.result?.turnout,
+    },
     ...(opts.includePrivate && opts.deviceNotes?.trim() ? { deviceNotes: opts.deviceNotes.trim() } : {}),
     ...(opts.includePrivate && opts.server ? { server: opts.server } : {}),
     outcome,
     steps,
-    ...(e ? { setup: { electionId: e.electionId, root: hexDigest(e.root), signatureBytes: e.rootSignature.length, registrarFingerprint: e.fingerprint, setupMs: e.setupMs, leaves: Array.from({ length: e.voters }, (_, i) => hexDigest(e.leaves.slice(i * 8, i * 8 + 8))) } } : {}),
+    ...(e ? { setup: { electionId: e.electionId, root: hexDigest(e.root), signatureBytes: e.rootSignature.length, registrarFingerprint: e.fingerprint, setupMs: e.setupMs, leaves: Array.from({ length: Math.min(e.voters, REPORT_LEAVES) }, (_, i) => hexDigest(e.leaves.slice(i * 8, i * 8 + 8))) } } : {}),
     phases,
     ...(bench.length ? { benchmark: bench } : {}),
     attacks,
@@ -387,7 +404,9 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
   if (a) {
     sections.push(`<section><h2>Recursive aggregation (native, server)</h2>${kv([
       ["Job", `${a.jobId} (${a.status})`],
-      ["Ballots aggregated", `${r.settings.voters} → 1 proof`],
+      ["Ballots aggregated", `${a.ballotCount ?? r.settings.turnout ?? r.settings.voters} → ${a.groups && a.groups > 1 ? `${a.groups} groups of ${a.groupSize}${a.mergeLevels ? ` → merged in ${a.mergeLevels} level(s) into 1 proof` : " (not merged)"}` : "1 proof"}`],
+      ["Merge", a.mergeMs != null ? `${fmtMs(a.mergeMs)}; merge tree verify → ${a.mergeVerify}` : undefined],
+      ["Peak RAM per stage", a.ram ? Object.entries(a.ram).filter(([, v]) => v).map(([k, v]) => `${k.replace(/Kb$/, "")} ${fmtBytes((v as number) * 1024)}`).join(", ") : undefined],
       ["Aggregate", a.aggregateMs != null ? fmtMs(a.aggregateMs) : undefined],
       ["Derive verifier key", a.deriveMs != null ? fmtMs(a.deriveMs) : undefined],
       ["Verify", a.verifyMs != null ? `${fmtMs(a.verifyMs)} → ${a.verify}` : undefined],
@@ -396,7 +415,7 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
       ["Aggregator peak RAM", a.peakRssKb != null ? fmtBytes(a.peakRssKb * 1024) : undefined],
       ["Election id", a.electionId],
       ["Eligibility root", a.eligibilityRoot],
-      ["Receipt root", a.receiptRoot],
+      ["Receipt commitment", a.receiptRoot],
       ["Proof file", a.proofFile],
       ["Ballot files", a.ballotDir],
     ])}${a.stages.length ? `<h3>Server stages</h3>${table(["Stage", "Start (s)", "Duration (s)"], a.stages.map((s) => [s.stage, s.startS.toFixed(1), s.durationS != null ? s.durationS.toFixed(1) : "–"]))}` : ""}${
@@ -415,7 +434,7 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
   }
 
   if (r.sweep?.length) {
-    sections.push(`<section><h2>Depth sweep</h2>${table(["Depth", "Voters", "Proving (browser)", "Aggregate", "Derive key", "Verify", "Whole job", "Proof size", "Peak RAM", "Verified"], r.sweep.map((x) => [x.depth, x.voters, fmtMs(x.proveWallMs), fmtMs(x.aggregateMs), fmtMs(x.deriveMs), fmtMs(x.verifyMs), fmtMs(x.jobMs), fmtBytes(x.proofBytes), x.peakRssKb ? fmtBytes(x.peakRssKb * 1024) : "–", x.verify]))}${barChart(r.sweep.map((x) => ({ label: `${x.voters} voters`, value: x.aggregateMs / 1000 })), "s aggregation", "#1d4ed8")}</section>`);
+    sections.push(`<section><h2>Group-size sweep</h2>${table(["Depth", "Group size", "Proving (browser)", "Aggregate", "Derive key", "Verify", "Whole job", "Proof size", "Peak RAM", "Verified"], r.sweep.map((x) => [x.depth, x.voters, fmtMs(x.proveWallMs), fmtMs(x.aggregateMs), fmtMs(x.deriveMs), fmtMs(x.verifyMs), fmtMs(x.jobMs), fmtBytes(x.proofBytes), x.peakRssKb ? fmtBytes(x.peakRssKb * 1024) : "–", x.verify]))}${barChart(r.sweep.map((x) => ({ label: `${x.voters} voters`, value: x.aggregateMs / 1000 })), "s aggregation", "#1d4ed8")}</section>`);
   }
 
   if (r.attacks?.length) {

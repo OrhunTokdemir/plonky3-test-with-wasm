@@ -5,7 +5,7 @@ import type { VerdictLine } from "../lib/verdict";
 import { AggregateStep } from "./run/AggregateStep";
 import { BallotsStep } from "./run/BallotsStep";
 import { ReceiptsStep } from "./run/ReceiptsStep";
-import { SetupStep } from "./run/SetupStep";
+import { SetupStep, type AggSettings, type DepthRange } from "./run/SetupStep";
 
 export type RunStep = 0 | 1 | 2 | 3;
 const TITLES = ["Set up the election", "Cast ballots", "Build the aggregate proof", "Check receipts and verdict"];
@@ -17,7 +17,12 @@ export type RunWizardProps = {
   busy: boolean;
   depth: number;
   setDepth: (d: number) => void;
-  range: { min: number; max: number };
+  turnout: number;
+  setTurnout: (n: number) => void;
+  agg: AggSettings;
+  setAgg: (a: AggSettings) => void;
+  cores: number;
+  range: DepthRange;
   workers: number;
   setWorkers: (n: number) => void;
   maxWorkers: number;
@@ -29,6 +34,7 @@ export type RunWizardProps = {
   onProve: () => void;
   onAggregate: () => void;
   onResume: () => void;
+  onRestart: () => void;
   onReceipts: () => void;
   onReports: () => void;
 };
@@ -37,12 +43,12 @@ export function RunWizard(p: RunWizardProps) {
   const { st, step, setStep, busy } = p;
   const e = st.election;
   const accepted = Object.values(st.ballots.rows).filter((r) => r.result === "Ok(())").length;
-  const done = [!!e, !!e && accepted === e.voters, !!st.agg?.result && st.agg.result.verify === "Ok(())", !!st.receipts?.length && st.receipts.every((r) => r.ok)];
+  const done = [!!e, !!e && accepted === e.participants.length, !!st.agg?.result && st.agg.result.verify === "Ok(())", !!st.receipts?.length && st.receipts.every((r) => r.ok)];
   // Why each step cannot be opened yet (undefined = it can).
   const blocked: (string | undefined)[] = [
     undefined,
     e ? undefined : "Create an election first (step 1).",
-    !e && !st.agg ? "Create an election first (step 1)." : e && accepted < e.voters && !st.agg ? `All ${e.voters} ballots must be accepted first (step 2).` : undefined,
+    !e && !st.agg ? "Create an election first (step 1)." : e && accepted < e.participants.length && !st.agg ? `All ${e.participants.length} ballots must be accepted first (step 2).` : undefined,
     st.agg?.result ? undefined : "Build the aggregate proof first (step 3).",
   ];
   const next = (step + 1) as RunStep;
@@ -65,11 +71,16 @@ export function RunWizard(p: RunWizardProps) {
         <h2 className="step-heading">
           Step {step + 1} of 4: {TITLES[step]}
         </h2>
-        {step === 0 && <SetupStep st={st} depth={p.depth} setDepth={p.setDepth} range={p.range} workers={p.workers} onCreate={p.onCreate} onRunAll={p.onRunAll} busy={busy} />}
+        {step === 0 && (
+          <SetupStep
+            st={st} depth={p.depth} setDepth={p.setDepth} turnout={p.turnout} setTurnout={p.setTurnout} agg={p.agg} setAgg={p.setAgg} range={p.range}
+            workers={p.workers} cores={p.cores} onCreate={p.onCreate} onRunAll={p.onRunAll} busy={busy}
+          />
+        )}
         {step === 1 && e && (
           <BallotsStep st={st} workers={p.workers} setWorkers={p.setWorkers} maxWorkers={p.maxWorkers} pattern={p.pattern} setPattern={p.setPattern} onProve={p.onProve} busy={busy} />
         )}
-        {step === 2 && <AggregateStep st={st} onAggregate={p.onAggregate} onResume={p.onResume} busy={busy} />}
+        {step === 2 && <AggregateStep st={st} agg={p.agg} cores={p.cores} onAggregate={p.onAggregate} onResume={p.onResume} onRestart={p.onRestart} busy={busy} />}
         {step === 3 && <ReceiptsStep st={st} verdict={p.verdict} onReceipts={p.onReceipts} onReports={p.onReports} busy={busy} />}
       </section>
 

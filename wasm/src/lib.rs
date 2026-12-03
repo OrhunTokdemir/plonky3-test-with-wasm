@@ -11,10 +11,13 @@ use voter_stark::air::{NUM_CANDIDATES, Witness, public_values};
 use voter_stark::ballot::{Ballot, BallotBox};
 use voter_stark::hash::{DIGEST, Digest, F, hash_leaf, nullifier};
 use voter_stark::package::{check_election_package as check_package, encode_key, prove_with_package};
-use voter_stark::receipts::{decode_path, encode_path, verify_receipt as check_receipt};
+use voter_stark::receipts::{decode_path, encode_path, verify_receipt_in};
 use voter_stark::registry::{Registrar, SignedRoot, Voter};
 use voter_stark::stark::{deserialize, prove_eligibility, serialize, verify_eligibility_at};
-use voter_stark::tree::{DEFAULT_DEPTH, MAX_DEPTH, MIN_DEPTH, MerkleTree, depth_supported};
+use voter_stark::tree::{
+    DEFAULT_DEPTH, MAX_DEPTH, MAX_GROUP_DEPTH, MAX_TURNOUT_DEPTH, MIN_DEPTH, MerkleTree,
+    RECOMMENDED_MAX_DEPTH, depth_supported,
+};
 use wasm_bindgen::prelude::*;
 
 const ELECTION_ID: u32 = 2026;
@@ -131,11 +134,34 @@ impl Election {
     }
 }
 
-/// Voter side: is my `(nullifier, vote)` under the native aggregate's `receipt_root`?
+/// Voter side: is my `(nullifier, vote)` in group `group` of the native aggregate, and do the
+/// published group receipt roots (`group_roots`, flattened `g x 8`) fold to the proven receipt
+/// `commitment`?
 #[wasm_bindgen]
-pub fn verify_receipt(nullifier: &[u32], vote: u32, path: &[u32], receipt_root: &[u32]) -> Result<bool, JsError> {
+pub fn verify_receipt(
+    nullifier: &[u32],
+    vote: u32,
+    path: &[u32],
+    group: u32,
+    group_roots: &[u32],
+    commitment: &[u32],
+) -> Result<bool, JsError> {
     let path = decode_path(path).ok_or_else(|| JsError::new("bad receipt path"))?;
-    Ok(check_receipt(&to_digest(nullifier)?, vote, &path, &to_digest(receipt_root)?))
+    if group_roots.is_empty() || group_roots.len() % DIGEST != 0 {
+        return Err(JsError::new("group roots must be g x 8 u32s"));
+    }
+    let roots: Vec<Digest> = group_roots
+        .chunks(DIGEST)
+        .map(to_digest)
+        .collect::<Result<_, _>>()?;
+    Ok(verify_receipt_in(
+        &to_digest(nullifier)?,
+        vote,
+        &path,
+        group as usize,
+        &roots,
+        &to_digest(commitment)?,
+    ))
 }
 
 #[wasm_bindgen]
@@ -219,7 +245,7 @@ pub struct RoguePackage {
     root: Vec<u32>,
     signature: Vec<u8>,
     key: Vec<u8>,
-    paths: Vec<u32>,
+    path: Vec<u32>,
 }
 
 #[wasm_bindgen]
@@ -236,18 +262,18 @@ impl RoguePackage {
     pub fn key(&self) -> Vec<u8> {
         self.key.clone()
     }
-    /// All voters' paths, flattened (`2^depth x 9·depth`).
+    /// The target voter's path in the rogue list (`9·depth` u32s).
     #[wasm_bindgen(getter)]
-    pub fn paths(&self) -> Vec<u32> {
-        self.paths.clone()
+    pub fn path(&self) -> Vec<u32> {
+        self.path.clone()
     }
 }
 
 #[wasm_bindgen]
-pub fn rogue_package(leaves: &[u32], election_id: u32, depth: u32) -> Result<RoguePackage, JsError> {
+pub fn rogue_package(leaves: &[u32], election_id: u32, depth: u32, voter: usize) -> Result<RoguePackage, JsError> {
     let d = checked_depth(depth)?;
-    if leaves.len() != (DIGEST << d) {
-        return Err(JsError::new("leaves must be 2^depth x 8 u32s"));
+    if leaves.len() != (DIGEST << d) || voter >= 1 << d {
+        return Err(JsError::new("leaves must be 2^depth x 8 u32s, voter < 2^depth"));
     }
     let leaves: Vec<Digest> = leaves.chunks(DIGEST).map(to_digest).collect::<Result<_, _>>()?;
     let tree = MerkleTree::new(&leaves);
@@ -257,7 +283,7 @@ pub fn rogue_package(leaves: &[u32], election_id: u32, depth: u32) -> Result<Rog
         root: signed.root.map(|x| x.as_canonical_u32()).to_vec(),
         signature: signed.signature.encode().to_vec(),
         key: encode_key(&rogue.verifying_key()),
-        paths: (0..leaves.len()).flat_map(|i| encode_path(&tree.path(i))).collect(),
+        path: encode_path(&tree.path(voter)),
     })
 }
 
@@ -309,6 +335,24 @@ pub fn max_depth() -> u32 {
 #[wasm_bindgen]
 pub fn default_depth() -> u32 {
     DEFAULT_DEPTH as u32
+}
+
+/// Largest depth offered without the "experimental" warning.
+#[wasm_bindgen]
+pub fn recommended_max_depth() -> u32 {
+    RECOMMENDED_MAX_DEPTH as u32
+}
+
+/// At most `2^max_turnout_depth()` ballots per aggregation.
+#[wasm_bindgen]
+pub fn max_turnout_depth() -> u32 {
+    MAX_TURNOUT_DEPTH as u32
+}
+
+/// Largest aggregation group: `2^max_group_depth()` ballots per group proof.
+#[wasm_bindgen]
+pub fn max_group_depth() -> u32 {
+    MAX_GROUP_DEPTH as u32
 }
 
 fn checked_depth(depth: u32) -> Result<usize, JsError> {

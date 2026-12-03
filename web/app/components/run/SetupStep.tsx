@@ -1,63 +1,115 @@
 "use client";
 
-import { AGG_RAM_GB, RUN_PRESETS, fmtEstimate, runSeconds } from "../../lib/estimates";
+import { DEFAULT_BUDGET_GB, MAX_TURNOUT, RUN_PRESETS, aggPlan, fmtEstimate, planText, runSeconds } from "../../lib/estimates";
 import { fmtMs, hexDigest } from "../../lib/format";
 import type { AppState } from "../../lib/types";
 import { Explainer } from "../Explainer";
 import { Term } from "../Term";
 import { CopyButton, KV } from "../ui";
 
-export function SetupStep({ st, depth, setDepth, range, workers, onCreate, onRunAll, busy }: {
+export type DepthRange = { min: number; max: number; recommended: number };
+export type AggSettings = { budgetGb: number; merge: boolean };
+
+/** Voter-list leaves shown in the table (a depth-16 list has 65 536). */
+const LEAVES_SHOWN = 64;
+
+export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAgg, range, workers, cores, onCreate, onRunAll, busy }: {
   st: AppState;
   depth: number;
   setDepth: (d: number) => void;
-  range: { min: number; max: number };
+  turnout: number;
+  setTurnout: (n: number) => void;
+  agg: AggSettings;
+  setAgg: (a: AggSettings) => void;
+  range: DepthRange;
   workers: number;
+  cores: number;
   onCreate: () => void;
   onRunAll: () => void;
   busy: boolean;
 }) {
   const e = st.election;
   const depths = Array.from({ length: range.max - range.min + 1 }, (_, i) => range.min + i);
+  const maxTurnout = Math.min(2 ** depth, MAX_TURNOUT);
+  const plan = aggPlan(turnout, agg.budgetGb, cores, agg.merge);
+  const experimental = depth > range.recommended;
+  const total = runSeconds(turnout, workers, agg.budgetGb);
+  const option = (d: number) => (
+    <option key={d} value={d}>
+      {d} ({(2 ** d).toLocaleString("en")} registered voters)
+    </option>
+  );
   return (
     <>
       <Explainer
         proves={<>Nobody can later swap or extend the voter list: every ballot is checked against this <Term k="signedRoot">signed root</Term>.</>}
         where="Your browser (WebAssembly)"
-        time="Under a second"
+        time={depth >= 14 ? "A few seconds" : "Under a second"}
       >
-        The registrar registers {2 ** depth} voters. Each voter gets a secret, and the hash of that secret becomes one{" "}
+        The registrar registers {(2 ** depth).toLocaleString("en")} voters. Each voter gets a secret, and the hash of that secret becomes one{" "}
         <Term k="leaf">leaf</Term> of the <Term k="voterList">voter list</Term>. The whole list is summarized by one{" "}
         <Term k="root">Merkle root</Term>, which the registrar signs together with the election id and the{" "}
-        <Term k="depth">tree depth</Term>.
+        <Term k="depth">tree depth</Term>. Then {turnout.toLocaleString("en")} of them vote.
       </Explainer>
 
       <h3>Choose a size</h3>
       <div className="preset-grid" role="radiogroup" aria-label="Election size">
-        {RUN_PRESETS.filter((p) => p.depth >= range.min && p.depth <= range.max).map((p) => (
-          <button key={p.id} role="radio" aria-checked={depth === p.depth} className={`preset ${depth === p.depth ? "on" : ""}`} disabled={busy} onClick={() => setDepth(p.depth)}>
-            <span className="preset-title">{p.label}</span>
-            <span>{2 ** p.depth} voters · depth {p.depth}</span>
-            <span className="muted small">
-              {fmtEstimate(runSeconds(p.depth, workers))} total · {AGG_RAM_GB[p.depth]} GB server RAM
-            </span>
-            <span className="muted small">{p.note}</span>
-          </button>
-        ))}
+        {RUN_PRESETS.filter((p) => p.depth >= range.min && p.depth <= range.max).map((p) => {
+          const on = depth === p.depth && turnout === p.turnout;
+          const pp = aggPlan(p.turnout, agg.budgetGb, cores, agg.merge);
+          return (
+            <button key={p.id} role="radio" aria-checked={on} className={`preset ${on ? "on" : ""}`} disabled={busy} onClick={() => (setDepth(p.depth), setTurnout(p.turnout))}>
+              <span className="preset-title">{p.label}</span>
+              <span>
+                {p.turnout.toLocaleString("en")} of {(2 ** p.depth).toLocaleString("en")} voters · depth {p.depth}
+              </span>
+              <span className="muted small">
+                {fmtEstimate(runSeconds(p.turnout, workers, agg.budgetGb))} total · {pp.ramGb.toFixed(1)} GB server RAM
+              </span>
+              <span className="muted small">{p.note}</span>
+            </button>
+          );
+        })}
       </div>
-      <details className="advanced">
-        <summary>Advanced: exact tree depth</summary>
-        <label>
-          Tree depth{" "}
-          <select value={depth} onChange={(x) => setDepth(Number(x.target.value))} disabled={busy}>
-            {depths.map((d) => (
-              <option key={d} value={d}>
-                {d} ({2 ** d} voters, {fmtEstimate(runSeconds(d, workers))}, {AGG_RAM_GB[d]} GB)
-              </option>
-            ))}
-          </select>
-        </label>
+      <details className="advanced" open={experimental || undefined}>
+        <summary>Advanced: tree depth, turnout, server memory</summary>
+        <div className="controls">
+          <label>
+            Tree depth{" "}
+            <select value={depth} onChange={(x) => setDepth(Number(x.target.value))} disabled={busy}>
+              <optgroup label={`Recommended (${range.min}–${range.recommended})`}>{depths.filter((d) => d <= range.recommended).map(option)}</optgroup>
+              {range.max > range.recommended && (
+                <optgroup label={`Experimental (${range.recommended + 1}–${range.max})`}>{depths.filter((d) => d > range.recommended).map(option)}</optgroup>
+              )}
+            </select>
+          </label>
+          <label>
+            Voters who vote{" "}
+            <input type="number" min={1} max={maxTurnout} value={turnout} disabled={busy} onChange={(x) => setTurnout(Math.max(1, Math.min(maxTurnout, Math.floor(Number(x.target.value)) || 1)))} />{" "}
+            <span className="muted">(1–{maxTurnout.toLocaleString("en")}; any number)</span>
+          </label>
+          <label>
+            Server memory budget{" "}
+            <input type="number" min={2} max={256} step={1} value={agg.budgetGb} disabled={busy} onChange={(x) => setAgg({ ...agg, budgetGb: Math.max(2, Math.min(256, Number(x.target.value) || DEFAULT_BUDGET_GB)) })} /> GB
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={agg.merge} disabled={busy} onChange={(x) => setAgg({ ...agg, merge: x.target.checked })} /> merge the group proofs into one
+          </label>
+        </div>
+        <p className="muted small">
+          Ballots are sorted by nullifier and split into groups of at most 32; each group gets its own proof, then the group proofs are merged pairwise
+          into one. The budget decides the group size and how many groups are proven at once (default {DEFAULT_BUDGET_GB} GB for a 32 GB machine).
+        </p>
       </details>
+      <p className="summary-line">
+        Plan: {turnout.toLocaleString("en")} ballots → {planText(plan)} · {fmtEstimate(total)} in total · peak ≈{plan.ramGb.toFixed(1)} GB server memory
+      </p>
+      {experimental && (
+        <p className="warn-text">
+          ⚠ Experimental depth {depth}: {(2 ** depth).toLocaleString("en")} registered voters. Needs high CPU power and a lot of memory; you will be asked to
+          confirm.
+        </p>
+      )}
 
       <div className="actions">
         <button
@@ -65,10 +117,10 @@ export function SetupStep({ st, depth, setDepth, range, workers, onCreate, onRun
           disabled={busy}
           onClick={() => (!e || confirm("Create a new election? The current ballots, aggregate and receipts are discarded.")) && onCreate()}
         >
-          {e ? `Create a new election (${2 ** depth} voters)` : `Create election (${2 ** depth} voters)`}
+          {e ? "Create a new election" : "Create election"} ({(2 ** depth).toLocaleString("en")} voters, {turnout.toLocaleString("en")} vote)
         </button>
         <button className="btn" disabled={busy} onClick={onRunAll} title="Create the election, prove all ballots, build the aggregate and check receipts without stopping">
-          Run all 4 steps automatically ({fmtEstimate(runSeconds(depth, workers))})
+          Run all 4 steps automatically ({fmtEstimate(total)})
         </button>
       </div>
 
@@ -76,12 +128,13 @@ export function SetupStep({ st, depth, setDepth, range, workers, onCreate, onRun
         <>
           <h3>Result</h3>
           <p className="summary-line">
-            Election {e.electionId} created with {e.voters} voters in {fmtMs(e.setupMs)}.
+            Election {e.electionId} created with {e.voters.toLocaleString("en")} registered voters in {fmtMs(e.setupMs)}; {e.participants.length.toLocaleString("en")} of them vote.
           </p>
           <KV
             rows={[
               ["Election id", e.electionId],
-              ["Tree depth / voters", `${e.depth} / ${e.voters}`],
+              ["Tree depth / voters", `${e.depth} / ${e.voters.toLocaleString("en")}`],
+              ["Voters who vote", `${e.participants.length.toLocaleString("en")} (spread over the tree)`],
               ["Merkle root", <span key="r" className="mono wrap">{hexDigest(e.root)} <CopyButton text={hexDigest(e.root)} /></span>],
               ["Signature", `ML-DSA-65 (post-quantum), ${e.rootSignature.length} bytes, over (election id, depth, root)`],
             ]}
@@ -102,7 +155,9 @@ export function SetupStep({ st, depth, setDepth, range, workers, onCreate, onRun
             </p>
           </div>
           <details className="advanced" open={e.voters <= 8}>
-            <summary>Voter list ({e.voters} leaves)</summary>
+            <summary>
+              Voter list ({e.voters.toLocaleString("en")} leaves{e.voters > LEAVES_SHOWN ? `, first ${LEAVES_SHOWN} shown` : ""})
+            </summary>
             <div className="table-scroll">
               <table className="grid">
                 <thead>
@@ -112,7 +167,7 @@ export function SetupStep({ st, depth, setDepth, range, workers, onCreate, onRun
                   </tr>
                 </thead>
                 <tbody>
-                  {Array.from({ length: e.voters }, (_, v) => (
+                  {Array.from({ length: Math.min(e.voters, LEAVES_SHOWN) }, (_, v) => (
                     <tr key={v}>
                       <td className="num">{v}</td>
                       <td className="mono small">{hexDigest(e.leaves.slice(v * 8, v * 8 + 8))}</td>

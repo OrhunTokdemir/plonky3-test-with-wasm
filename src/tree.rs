@@ -9,9 +9,17 @@ use crate::hash::{Digest, compress};
 pub const DEFAULT_DEPTH: usize = 3;
 /// Smallest supported depth (2 voters).
 pub const MIN_DEPTH: usize = 1;
-/// Largest supported depth (32 voters). Bounded by native aggregation memory, which grows
-/// roughly linearly with the number of ballots (~2.3 GB for 8).
-pub const MAX_DEPTH: usize = 5;
+/// Largest supported depth (65,536 voters). Depths above [`RECOMMENDED_MAX_DEPTH`] are
+/// experimental: the tree and the ballot proofs stay cheap, but the web app warns first.
+/// The ballot AIR fits up to `TRACE_ROWS - 2` levels (`air.rs`).
+pub const MAX_DEPTH: usize = 16;
+/// Largest depth the web app offers without an "experimental" warning (1,024 voters).
+pub const RECOMMENDED_MAX_DEPTH: usize = 10;
+/// Most ballots in one aggregation: `2^MAX_TURNOUT_DEPTH` (whatever the tree depth).
+pub const MAX_TURNOUT_DEPTH: usize = 10;
+/// Largest aggregation group, `2^MAX_GROUP_DEPTH` ballots per group proof. Group proving
+/// memory grows roughly linearly with the group size (~9.4 GB for 32 ballots).
+pub const MAX_GROUP_DEPTH: usize = 5;
 
 /// Default depth, kept for callers that use the fixed-size API.
 pub const DEPTH: usize = DEFAULT_DEPTH;

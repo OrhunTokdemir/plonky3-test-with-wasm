@@ -21,7 +21,8 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 ## How it works (roles and flow)
 
 1. **Registrar.** Gives each of the `2^d` voters a secret and builds a Poseidon2 Merkle tree
-   whose leaves are `H(secret)`; the depth `d` is 1–5, default 3. It signs
+   whose leaves are `H(secret)`; the depth `d` is 1–16, default 3 (1–10 recommended, 11–16
+   experimental: the web app asks for confirmation). It signs
    `(election_id, depth, root)` with ML-DSA-65.
 2. **Voter (browser, wasm).** First checks that the root really comes from the registrar.
    - The registrar publishes its key fingerprint (SHA-256 of the ML-DSA-65 public key) and the
@@ -35,14 +36,23 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
      `H(secret, election_id)` and a vote. The proof reveals nothing else.
 3. **Ballot box (browser worker).** Verifies each ballot STARK against the signed root and
    depth, rejects a nullifier it has already seen, and tallies.
-4. **Aggregator (native server job).** Verifies all `2^d` ballot STARKs *inside* a recursive
-   circuit. It outputs one aggregate proof of
-   `(eligibility_root, election_id, receipt_root, tally)`, plus a Merkle receipt path per ballot.
-5. **Anyone.** Verifies the aggregate with a verifier key derived independently from the circuit.
-6. **Each voter.** Checks their own `(nullifier, vote)` against `receipt_root` with their
-   receipt path.
-7. **Optional: Ethereum.** `chain/` stores the aggregate proof permanently on Ethereum: SSTORE2
-   data contracts, plus a `ProofRegistry` keyed by receipt root.
+4. **Aggregator (native server job).** Takes any number of ballots up to 1,024. It sorts them by
+   nullifier key and splits them into groups of at most 32 slots that fit a memory budget
+   (default 24 GB; several groups are proven at once when they fit).
+   - Each **group proof** verifies its ballot STARKs *inside* a recursive circuit and proves its
+     nullifier keys strictly increase and end below the next group's first key.
+   - Group proofs are **merged** pairwise (state-transition composition: left final state ==
+     right initial state) into one proof of
+     `(eligibility_root, election_id, receipt_commitment, tally, count)`.
+   - Each ballot gets a receipt: its group and a Merkle path in that group's receipt tree.
+   - So double votes are ruled out *by the proofs*, inside a group and across group borders.
+5. **Anyone.** Verifies with keys derived independently from the circuits:
+   `verify-election <proofs/aggregate-…>` checks the signature, every group and merge proof, the
+   group chain and the receipt roots.
+6. **Each voter.** Checks their own `(nullifier, vote)` against their group's receipt root, and
+   that the published group roots fold to the proven `receipt_commitment`.
+7. **Optional: Ethereum.** `chain/` stores the (merged) aggregate proof permanently on Ethereum:
+   SSTORE2 data contracts, plus a `ProofRegistry` keyed by receipt commitment.
 
 ## Components
 
@@ -60,7 +70,7 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 `web/` is a **test bench**, not a voting product. It has four sections:
 - **Run test:** walks through one election in 4 guided steps (setup → ballots → aggregate →
   receipts and verdict). Each step explains what happens and what it proves.
-- **Security tests:** a checklist suite of 39 attacks (44 checks with the circuit-only variants)
+- **Security tests:** a checklist suite of 46 attacks (52 checks with the circuit-only variants)
   that try to sneak false data past the voter's own root check, the ballot box, the aggregator, the aggregate verifier and the
   receipt check. Each must be rejected.
 - **Benchmarks:** browser proving with 1 vs N workers, and a depth sweep of aggregation time and
@@ -76,13 +86,14 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   - no anonymous network layer;
   - the demo generates every voter secret in one browser;
   - 3 candidates;
-  - the batch size equals the voter count `2^d`;
+  - at most 1,024 ballots per aggregation (`MAX_TURNOUT_DEPTH = 10`);
   - not audited.
 
 ## Map
 
-- `src/tree.rs`: Merkle tree with runtime depth, `DEFAULT_DEPTH`/`MIN_DEPTH`/`MAX_DEPTH`
-  (`DEPTH`/`NUM_LEAVES` are the default-depth aliases).
+- `src/tree.rs`: Merkle tree with runtime depth, `DEFAULT_DEPTH`/`MIN_DEPTH`/`MAX_DEPTH` (16),
+  `RECOMMENDED_MAX_DEPTH` (10), `MAX_TURNOUT_DEPTH` (10: ≤ 1,024 ballots per aggregation),
+  `MAX_GROUP_DEPTH` (5: ≤ 32 slots per group) (`DEPTH`/`NUM_LEAVES` are the default-depth aliases).
 - `src/air.rs`: `VoterAir::new(depth)` (`Default` = depth 3), trace generation, ballot
   public-value layout `pv`. Selector columns (`depth + 2`) are the last columns of each row.
 - `src/stark.rs`: the leaf (ballot) STARK `Config` and `fri_params`. It holds the
@@ -90,10 +101,28 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 - `src/aggregate.rs` *(feature `aggregation`)*:
   - `FriRecursionConfig for Config`, a BabyBear port of upstream `koala_bear_d4_poseidon2_salted`;
   - the non-hiding output config `AggConfig`;
-  - the 2^depth→1 circuit `build_circuit`, with statement layout `agg_pv` (same for all depths);
-  - `aggregate`, `aggregate_for_root`, `aggregate_unchecked` (test-only), `AggregateVerifier`
-    (`derive_for(depth)`; `derive()` is the default depth).
-- `src/receipts.rs`: receipt tree, `verify_receipt`, `encode_path`/`decode_path`
+  - the group circuit `build_group_circuit(tree_depth, group_depth)`: verifies `2^group_depth`
+    ballot slots (empty slots repeat slot 0 and are masked by public `act` bits), strictly
+    increasing 62-bit nullifier keys (`decompose_to_bits` + bitwise `less_than`), last key <
+    public `next_key`, tally onto `init_tally`, group receipt root folded into `init_acc`;
+  - statement layout `agg_pv` (45): `[initial state (22), final state (22), count]`, a state being
+    `key[2], root[8], election_id, tally[3], acc[8]`; `AggregateStatement` (`for_group`, `chain`,
+    `check_election`, `tally()` = final − initial, `receipt_commitment()`);
+  - `GroupProver` (one built circuit, many groups), `verified_sorted_children`, `sort_ballots`;
+  - `aggregate`, `aggregate_for_root` (one group, ≤ 32), `aggregate_unchecked` (test-only),
+    `AggregateVerifier` (`derive_group(tree_depth, group_depth)`, `derive_for(d)` = `(d, d)`).
+- `src/merge.rs` *(feature `aggregation`)*: 2→1 merges with the public
+  `TrustedPreparedAggregation::new_state_transition` (no fork); merge keys are cached by child
+  shapes; `merge_all`, `verify_tree` (rebuilds every merge key from the group key), `pairs`.
+- `src/election.rs` *(feature `aggregation`)*: `GROUP_RAM_GB`/`MERGE_RAM_GB` (measured),
+  `options_for_budget`, `Plan` (sort and split), `aggregate_election` (parallel groups, checkpoints
+  `group-<i>.bin/.json`, reused only if the statement matches and the proof verifies),
+  `merge_groups`, `verify_groups`.
+- `src/bin/verify_election.rs`: the `verify-election` CLI (independent check of a saved result,
+  time and peak RAM per step; `--registrar-key` pins the official key).
+- `src/receipts.rs`: receipt tree (`Receipts::padded` for groups with empty slots),
+  `receipt_commitment(group_roots)`, `verify_receipt_in(…, group, group_roots, commitment)`,
+  `verify_receipt`, `encode_path`/`decode_path`
   (`path_u32s(depth) = 9·depth` u32s; the depth follows from the length).
 - `src/package.rs`: the voter-side election-package check.
   - `check_election_package`: ML-DSA-65 signature, plus leaf + path → signed root.
@@ -103,11 +132,16 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   - `Registrar::sign_root` (`registry.rs`) only stages rogue-registrar attacks.
 - `src/hash.rs`: native Poseidon2. Every hash is one width-16 permutation truncated to 8.
 - `src/bin/aggregator.rs`: JSON stdin→stdout service run by the web job queue
-  (`web/app/api/aggregate/jobs.ts`). Prints `stage: …` progress lines on stderr. Optional request
-  flags for the attack UI: `skipPrechecks` (no native child verification: `aggregate_unchecked`
-  under `catch_unwind`, so the recursive circuit alone must reject a bad batch) and
-  `aggregateAttacks` (after the honest verify, verify flipped-byte proofs and edited statements;
-  the response gets `attacks[{ name, rejected, detail }]`).
+  (`web/app/api/aggregate/jobs.ts`). Prints `stage: …` progress lines on stderr. Proofs come as
+  byte arrays or base64. Options: `budgetGb`, `maxGroupDepth`, `parallel`, `merge`,
+  `checkpointDir` (relative, under `proofs/`; set by `jobs.ts`). Peak RAM is reset and read per
+  stage (`ram.{prove,merge,derive,verify,mergeVerify}Kb`). Saves `proofs/aggregate-<hex>/`
+  (`election.json`, `group-<i>.*`, `merge-<level>-<i>.*`) and the final proof
+  `proofs/aggregate-<hex>.bin`, `<hex>` = receipt commitment. Flags for the attack UI:
+  `skipPrechecks` (no native child verification, so the circuits alone must reject a bad batch)
+  and `aggregateAttacks` (after the honest verify: flipped bytes in a group proof, edited
+  statements, groups out of order, first group dropped, inflated tally on the merged proof; the
+  response gets `attacks[{ name, rejected, detail }]`).
   - Optional `registrarKey`: verify the signed root before any proving (also with
     `skipPrechecks`; the web app omits it only for "circuit alone" batch tests).
   - **Parent watchdog** (Unix): exits within about 0.5 s when its parent (the Next server) dies,
@@ -119,10 +153,13 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   `check_proof` (ballot-box checks minus the nullifier set, records nothing),
   `registrar_key()`, `path(i)`, `check_election_package`, `prove_ballot_signed` (the voter
   device; the web app always uses it), `prove_ballot` (unchecked, attack ballots only),
-  `rogue_package` (security tests: a voter list signed by a new rogue registrar), `verify_receipt`,
-  `min_depth`/`max_depth`/`default_depth`).
+  `rogue_package(leaves, eid, depth, voter)` (security tests: a voter list signed by a new rogue
+  registrar; returns that voter's path), `verify_receipt(nf, vote, path, group, group_roots,
+  commitment)`, `min_depth`/`max_depth`/`default_depth`/`recommended_max_depth`/
+  `max_turnout_depth`/`max_group_depth`).
 - `web/public/worker.js`: worker commands.
-  - `ping`, `setup` (also returns `registrarKey`, `fingerprint`, `paths`).
+  - `ping` (depth limits), `setup { depth, voters }` (also returns `registrarKey`, `fingerprint`,
+    and `paths` only for the listed voters: all paths at depth 16 would be ~37 MB), `paths`.
   - `prove { pkg, pinned: { fingerprint, electionId }, secret, path, vote }`: the voter device.
     It replies `refused: "Err(…)"` instead of proving when the package does not check out.
   - `checkPackage` (`result` with the pinned checks, `raw` without), `proveUnchecked` (attacker
@@ -133,7 +170,8 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   glossary, Auto/Light/Dark theme), one collapsed console docked at the bottom, and three
   independent `Session`s:
   - run: the guided election;
-  - suite: the security tests' own depth-1 election;
+  - suite: the security tests' own election (depth 2, 3 of 4 voters vote, aggregated in groups
+    of 2 with one merge, so the group and merge attacks apply);
   - bench: throwaway elections.
 
   Only one action runs at a time across all three. Pieces:
@@ -181,6 +219,9 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 - `tests/negative.rs`: 15 ballot tests (default depth). `tests/depth.rs`: 5 runtime-depth tests.
   `tests/aggregation.rs`: 12 aggregation tests (they share one aggregate and serialize heavy
   work through a mutex), plus `--ignored` slow ones at depths 1 and 4.
+  `tests/groups.rs`: 5 group tests (partly filled group, chain, double vote across a group
+  border rejected by the circuit alone, odd turnout merged + `verify_tree` + receipts,
+  checkpoint resume).
 
 ## Commands
 
@@ -190,11 +231,13 @@ cargo test --release --test depth          # fast
 cargo test --release --test package        # fast (voter-side root check)
 cargo test --release --test aggregation    # slow (~3 min, ~2.3 GB RAM)
 cargo test --release --test aggregation -- --ignored --test-threads=1   # depths 1 and 4 (slower, more RAM)
+cargo test --release --test groups         # slow (~5 min): groups, merge, checkpoints
 cargo test --release                       # everything
 cargo test --release --no-default-features # library without recursion (what wasm uses)
-cargo run --release [-- <depth>]           # CLI demo incl. aggregation (default depth 3)
+cargo run --release [-- <depth> [<turnout>]]   # CLI demo incl. groups + merge (default depth 3)
+cargo run --release --bin verify-election -- proofs/aggregate-<hex>   # independent check
 cd web && npm run wasm                     # wasm-pack build into web/public/pkg
-cd web && npm run aggregator               # cargo build --release --bin aggregator
+cd web && npm run aggregator               # cargo build --release --bin aggregator --bin verify-election
 cd web && npm run dev
 cd chain && forge test && cargo test --release   # Ethereum proof storage (needs Foundry)
 ```
@@ -208,8 +251,15 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   `aggregate.rs`) must equal `hash.rs`. `in_circuit_poseidon2_matches_native` guards this.
 - **The depth is part of the statement.** The registrar signs `(election_id, depth, root)`;
   verify ballots with `verify_eligibility_at(…, signed.depth())`, aggregates with
-  `derive_for(depth)`. A proof for one depth must never be checked against another depth's AIR.
-  Keep `MAX_DEPTH` in `src/tree.rs` and in `web/app/api/aggregate/route.ts` in sync.
+  `derive_group(depth, group_depth)`. A proof for one depth must never be checked against another
+  depth's AIR. Keep `MAX_DEPTH` and `MAX_TURNOUT_DEPTH` in `src/tree.rs` and in
+  `web/app/api/aggregate/route.ts` in sync, and `GROUP_RAM_GB`/`MERGE_RAM_GB` in
+  `src/election.rs` and `web/app/lib/estimates.ts`.
+- **Double votes are excluded by the proofs, not by the aggregator.** Group keys must stay
+  strictly increasing and bounded by `next_key`; a merge must keep constraining left final ==
+  right initial. Never move the nullifier check out of the circuits.
+- **The ballot count is public, not bound to the ballot box.** Any turnout is a valid election;
+  a dropped ballot is caught by comparing `count` with the ballot box (the web app does).
 - **Leaf FRI params must keep `batch_proof_of_work_bits = 0`.** The recursive verifier rejects
   batch grinding. Changing leaf FRI params changes the circuit size: re-measure time and memory.
 - **No recursion crates in wasm.** Aggregation code lives only behind
@@ -232,8 +282,10 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   `web/node_modules/next/dist/docs/` before using Next-specific APIs.
 - API contract (background job, never runs recursion in wasm):
   - `POST /api/aggregate` with
-    `{ root, rootSignature, registrarKey?, electionId, depth, ballots: [{ nullifier, vote, proof }; 2^depth], keepAlive? }`
-    returns `202 { ok, jobId, status, stage }` immediately.
+    `{ root, rootSignature, registrarKey?, electionId, depth, ballots: [{ nullifier, vote, proof (bytes or base64) }; 1..=min(2^depth, 1024)], keepAlive?, budgetGb?, merge?, maxGroupDepth?, resumeOf? }`
+    returns `202 { ok, jobId, status, stage }` immediately. The server sets `checkpointDir` to
+    `proofs/jobs/<resumeOf ?? jobId>/groups` (a client-sent `checkpointDir` is refused), so
+    "Restart, reusing finished groups" skips groups an earlier job finished.
   - `GET /api/aggregate/<jobId>` returns
     `{ ok, id, depth, ballots, status: queued|running|done|error|cancelled, stage, stages[{name, at}], log[{at, line}],
     pid?, limitMs, deadlineAt?, keepAlive, lastPolledAt, cancelReason?, elapsedMs, result?, error? }`
@@ -242,20 +294,24 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   - `PATCH /api/aggregate/<jobId>` with `{ extendMinutes?: 1..120, noLimit?: true, keepAlive?: boolean }`.
   - `POST /api/aggregate/<jobId>/stop` is the `sendBeacon` target on `pagehide`; it ignores
     keep-alive jobs.
-  - Optional POST fields `skipPrechecks`, `aggregateAttacks` and `registrarKey` are passed through to
-    the aggregator.
+  - Optional POST fields `skipPrechecks`, `aggregateAttacks`, `registrarKey`, `budgetGb`, `merge`
+    and `maxGroupDepth` are passed through to the aggregator.
   - **No rogue aggregation:** `jobs.ts` kills a job in each of these cases:
     - on DELETE, or on the page's beacon;
     - after 60 s without a status poll (crashed browser, sleeping laptop), unless `keepAlive`;
-    - at its time limit: max(10 min, 4 × the expected time), or `AGGREGATOR_TIME_LIMIT_S`;
+    - at its time limit: max(10 min, 4 × the expected time for its ballots, from
+      `lib/estimates.ts`), or `AGGREGATOR_TIME_LIMIT_S`;
     - on SIGINT/SIGTERM/SIGHUP/exit of the Node server.
 
     A hard-killed server is covered by the aggregator's parent watchdog. Each of these paths
     was verified by hand. The page's Cancel button also stops running server jobs.
   - `GET /api/info` returns the server's CPU model, cores, RAM, OS, Node, aggregator build time and git commit.
-  - `result` is the aggregator's output: `{ ok, depth, aggregateMs, deriveMs, verifyMs, peakRssKb?, verify,
-    proofBytes, proofFile, ballotDir, ballotFiles[n], statement[20], receipts[n][9·depth], attacks? }`
-    with `n = 2^depth`.
+  - `result` is the aggregator's output: `{ ok, depth, turnout, groupDepth, parallel, merge, budgetGb,
+    aggregateMs, buildMs, deriveMs, verifyMs, peakRssKb?, ram, verify, groups[{ statement, ballots,
+    proofFile, proofBytes, proveMs, resumed }], merged?{ levels, mergeMs, deriveVerifyMs, verify },
+    proofBytes, proofFile, proofDir, ballotDir, ballotFiles[n], statement[45], receipts[n][9·g],
+    receiptGroups[n], groupRoots[groups][8], attacks? }` with `n` = ballots in request order and
+    `g` = group depth. Read the statement with `statementParts` (`lib/types.ts`).
   - Jobs run one at a time (memory). State is in memory on `globalThis`; finished jobs are also
     written to `proofs/jobs/<jobId>.json`.
   - The page retries a failed poll up to 10 times (not on 404), offers "Resume job" after a
@@ -264,11 +320,13 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   only what the user types into "Device notes"; the privacy toggle strips notes and server info.
   History keeps the last 20 reports in localStorage (without logs). Reports include the verdict,
   setup (root, leaves), the security suite with what/why/expected per test (`suite`), the
-  benchmark and depth sweep (`sweep`), a glossary appendix and the merged log. The schema stays
+  benchmark (rows per tree depth) and group-size sweep (`sweep`), a glossary appendix and the
+  merged log. At most 1,024 leaves are kept in a report. The schema stays
   `voter-stark-report/v1` (new fields are optional, so older reports still import).
 - Time and memory estimates come from `web/app/lib/estimates.ts`; re-measure and update them
   when the circuits or FRI parameters change.
-  The aggregate goes to `proofs/aggregate-<receipt-root>.bin`, each ballot to
+  The final proof goes to `proofs/aggregate-<receipt-commitment>.bin` (all group and merge proofs
+  to `proofs/aggregate-<receipt-commitment>/`), each ballot to
   `proofs/ballots/<nullifier>.bin` (`proof_store` format, with the root signature embedded).
 - The job runner (and `/api/info`'s `git` call) strips `LD_PRELOAD` before spawning children. Editor extensions inject Node
   addons that crash it.
@@ -282,8 +340,12 @@ Always build and test with `--release`; recursion is unusably slow in debug.
 
 - There is no test where a forged child proof reaches the in-circuit verifier. Today the
   invalid-child case fails earlier, in FRI path reconstruction.
-- The batch size equals the voter count `2^depth`, so aggregation memory caps the depth at 5.
-- Native aggregation is single-threaded. An optional `parallel` feature, which needs
-  `p3-circuit-prover/parallel`, could speed it up.
-- 2→1 tree aggregation needs a small fork of Plonky3-recursion, because the custom-statement APIs
-  are `pub(crate)`.
+- At most 1,024 ballots per aggregation (32 groups, about 2 hours). More would need a bigger
+  `COUNT_BITS` (11 now) and longer runs, not a new design.
+- Proving one group is single-threaded; the aggregator runs several groups at once when the
+  memory budget allows. An optional `parallel` feature (`p3-circuit-prover/parallel`) could speed
+  up each group.
+- Two different voters with the same 62-bit nullifier key (about 2^-42 at 1,024 ballots) make
+  the aggregation fail (`KeyCollision`); they never let a double vote through.
+- The time estimates for many groups are extrapolated from one 2-group run at depth 10; re-measure
+  a full 1,024-ballot run and update `lib/estimates.ts`.

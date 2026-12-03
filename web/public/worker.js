@@ -2,6 +2,7 @@
 // Each worker has its own wasm instance; timings use performance.now() around the wasm call only.
 import init, {
   Election, prove_ballot, prove_ballot_signed, check_election_package, rogue_package, verify_receipt, min_depth, max_depth, default_depth,
+  recommended_max_depth, max_turnout_depth, max_group_depth,
 } from "/pkg/voter_stark_wasm.js";
 
 const ready = init();
@@ -32,8 +33,11 @@ self.onmessage = async ({ data: msg }) => {
     const t0 = performance.now();
     switch (msg.cmd) {
       case "ping":
-        // Supported voter-tree depths, straight from Rust (src/tree.rs).
-        out = { minDepth: min_depth(), maxDepth: max_depth(), defaultDepth: default_depth() };
+        // Supported voter-tree depths and aggregation limits, straight from Rust (src/tree.rs).
+        out = {
+          minDepth: min_depth(), maxDepth: max_depth(), defaultDepth: default_depth(), recommendedMaxDepth: recommended_max_depth(),
+          maxTurnoutDepth: max_turnout_depth(), maxGroupDepth: max_group_depth(),
+        };
         break;
       case "setup":
         election?.free();
@@ -44,9 +48,13 @@ self.onmessage = async ({ data: msg }) => {
             secrets: election.secrets(), leaves: election.leaves(), electionId: election.election_id(), depth: election.depth(),
             root: Array.from(election.root()), rootSignature: Array.from(election.root_signature()),
             registrarKey, fingerprint: await fingerprint(registrarKey),
-            paths: Array.from({ length: 2 ** election.depth() }, (_, i) => Array.from(election.path(i))),
+            // Only the voters who will vote get their path (all paths at depth 16 would be ~37 MB).
+            paths: Object.fromEntries((msg.voters ?? [0]).map((i) => [i, Array.from(election.path(i))])),
           };
         }
+        break;
+      case "paths":
+        out = { paths: Object.fromEntries(msg.voters.map((i) => [i, Array.from(election.path(i))])) };
         break;
       case "checkPackage":
         // `raw`: only the cryptographic part (signature + membership), without the published-key checks.
@@ -79,10 +87,8 @@ self.onmessage = async ({ data: msg }) => {
         break;
       }
       case "roguePackage": {
-        const r = rogue_package(msg.leaves, msg.electionId, msg.depth);
-        const per = 9 * msg.depth;
-        const paths = Array.from(r.paths);
-        out = { root: Array.from(r.root), rootSignature: Array.from(r.signature), registrarKey: Array.from(r.key), paths: Array.from({ length: paths.length / per }, (_, i) => paths.slice(i * per, (i + 1) * per)) };
+        const r = rogue_package(msg.leaves, msg.electionId, msg.depth, msg.voter);
+        out = { root: Array.from(r.root), rootSignature: Array.from(r.signature), registrarKey: Array.from(r.key), path: Array.from(r.path) };
         r.free();
         break;
       }
@@ -96,7 +102,9 @@ self.onmessage = async ({ data: msg }) => {
         out = { tally: Array.from(election.tally()) };
         break;
       case "checkReceipt":
-        out = { found: verify_receipt(msg.nullifier, msg.vote, msg.path, msg.receiptRoot) };
+        // Path in the ballot's group, the published group receipt roots (flattened), and the
+        // receipt commitment from the proven statement.
+        out = { found: verify_receipt(msg.nullifier, msg.vote, msg.path, msg.group, msg.groupRoots.flat(), msg.commitment) };
         break;
       default:
         throw new Error(`unknown cmd ${msg.cmd}`);

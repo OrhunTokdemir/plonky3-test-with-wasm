@@ -184,6 +184,7 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
     ["Run kind", r.kind],
     ["Tree depth", r.settings.depth],
     ["Voters", r.settings.voters],
+    ["Ballots cast", r.settings.turnout ?? r.settings.voters],
     ["Browser workers", r.settings.workers],
     ["Attacks rejected", r.attacks?.length ? `${r.attacks.filter((x) => x.rejected).length}/${r.attacks.length}` : undefined],
     ["Aggregate verify", a?.verify],
@@ -195,7 +196,13 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
     ["Aggregator peak RAM (KiB)", a?.peakRssKb],
     ["Election id", a?.electionId],
     ["Eligibility root", a?.eligibilityRoot],
-    ["Receipt root", a?.receiptRoot],
+    ["Receipt commitment", a?.receiptRoot],
+    ["Ballot count in proof", a?.ballotCount],
+    ["Groups", a?.groups],
+    ["Group size", a?.groupSize],
+    ["Merge levels", a?.mergeLevels],
+    ["Merge (ms)", a?.mergeMs],
+    ["Merge tree verify", a?.mergeVerify],
     ["Tally in proof", a?.tally?.join(" / ")],
     ["Ballot-box tally", a?.ballotBoxTally?.join(" / ")],
     ["Proof file", a?.proofFile],
@@ -242,7 +249,7 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
     sheets.push({ name: "Security tests", rows: [["Test", "Variant", "We try", "Why it matters", "Expected", "Result", "ms", "Technical detail"], ...r.suite.tests.map((t): Cell[] => [t.title, t.variant, t.what, t.why, t.expected, t.status === "pass" ? "PASS (rejected)" : t.status === "fail" ? "FAIL (accepted)" : "ERROR", t.ms, t.detail])], widths: [32, 14, 50, 50, 30, 16, 9, 90] });
   }
   if (r.sweep?.length) {
-    sheets.push({ name: "Depth sweep", rows: [["Depth", "Voters", "Proving ms", "Aggregate ms", "Derive ms", "Verify ms", "Job ms", "Proof bytes", "Peak RAM KiB", "Verify"], ...r.sweep.map((x): Cell[] => [x.depth, x.voters, x.proveWallMs, x.aggregateMs, x.deriveMs, x.verifyMs, x.jobMs, x.proofBytes, x.peakRssKb, x.verify])], widths: [7, 8, 12, 13, 11, 10, 11, 12, 13, 12] });
+    sheets.push({ name: "Group-size sweep", rows: [["Depth", "Group size", "Proving ms", "Aggregate ms", "Derive ms", "Verify ms", "Job ms", "Proof bytes", "Peak RAM KiB", "Verify"], ...r.sweep.map((x): Cell[] => [x.depth, x.voters, x.proveWallMs, x.aggregateMs, x.deriveMs, x.verifyMs, x.jobMs, x.proofBytes, x.peakRssKb, x.verify])], widths: [7, 8, 12, 13, 11, 10, 11, 12, 13, 12] });
   }
   const oldAttacks = r.phases.flatMap((p) => (p.attacks ?? []).map((x): Cell[] => [p.name, x.attack, "", "", x.result]));
   if (r.attacks?.length || oldAttacks.length) {

@@ -15,7 +15,11 @@
 pub mod aggregate;
 pub mod air;
 pub mod ballot;
+#[cfg(feature = "aggregation")]
+pub mod election;
 pub mod hash;
+#[cfg(feature = "aggregation")]
+pub mod merge;
 pub mod package;
 pub mod proof_store;
 pub mod receipts;

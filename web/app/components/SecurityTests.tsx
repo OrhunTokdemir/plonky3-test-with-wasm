@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { fmtEstimate } from "../lib/estimates";
 import { fmtMs } from "../lib/format";
-import { resultKeys, suiteSeconds, summarize, type SuiteState } from "../lib/suite";
+import { SUITE_TURNOUT, resultKeys, suiteSeconds, summarize, type SuiteState } from "../lib/suite";
 import { GROUPS, SUITE_PRESETS, TESTS, presetSelection, type SuitePreset, type TestDef } from "../lib/tests";
 import type { TestResult } from "../lib/types";
 import { Explainer, Status } from "./Explainer";
@@ -30,7 +30,7 @@ export function SecurityTests({ suite, busy, runElection, workers, onRun }: {
   suite: SuiteState;
   busy: boolean;
   /** Depth of the Run-test election, if one exists. */
-  runElection?: { depth: number; voters: number };
+  runElection?: { depth: number; voters: number; turnout: number };
   workers: number;
   onRun: (opts: { ids: string[]; circuit: boolean; fresh: boolean }) => void;
 }) {
@@ -39,9 +39,9 @@ export function SecurityTests({ suite, busy, runElection, workers, onRun }: {
   const [circuit, setCircuit] = useState(false);
   const [fresh, setFresh] = useState(true);
   const usesFresh = fresh || !runElection;
-  const depth = usesFresh ? 1 : runElection!.depth;
+  const turnout = usesFresh ? SUITE_TURNOUT : runElection!.turnout;
   const nChecks = resultKeys(selected, circuit).length;
-  const est = suiteSeconds(selected, circuit, depth, workers, usesFresh);
+  const est = suiteSeconds(selected, circuit, turnout, workers, usesFresh);
   const sum = summarize(suite);
   const running = suite.running;
 
@@ -87,11 +87,11 @@ export function SecurityTests({ suite, busy, runElection, workers, onRun }: {
       </div>
       <div className="controls">
         <label className="check">
-          <input type="radio" name="src" checked={usesFresh} onChange={() => setFresh(true)} disabled={busy} /> use a fresh test election (2 voters; recommended, fast)
+          <input type="radio" name="src" checked={usesFresh} onChange={() => setFresh(true)} disabled={busy} /> use a fresh test election (4 registered voters, 3 vote; recommended)
         </label>
         <label className="check" title={runElection ? undefined : "create an election in Run test first"}>
           <input type="radio" name="src" checked={!usesFresh} onChange={() => setFresh(false)} disabled={busy || !runElection} /> use the election from Run test
-          {runElection ? ` (${runElection.voters} voters; its aggregate will be rebuilt)` : " (none yet)"}
+          {runElection ? ` (${runElection.voters.toLocaleString("en")} voters, ${runElection.turnout.toLocaleString("en")} vote; its aggregate will be rebuilt, the group and merge checks need at least 3 ballots)` : " (none yet)"}
         </label>
       </div>
 

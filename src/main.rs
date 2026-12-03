@@ -4,13 +4,14 @@ use voter_stark::air::{NUM_CANDIDATES, TRACE_ROWS, num_cols};
 use voter_stark::ballot::{BallotBox, cast_ballot};
 use voter_stark::proof_store;
 use voter_stark::registry::{Registrar, digest_hex};
-use voter_stark::tree::{DEFAULT_DEPTH, MAX_DEPTH, MIN_DEPTH, depth_supported};
+use voter_stark::tree::{DEFAULT_DEPTH, MAX_DEPTH, MAX_TURNOUT_DEPTH, MIN_DEPTH, depth_supported};
 
 const ELECTION_ID: u32 = 2026;
 const PROOF_DIR: &str = "proofs";
 const BALLOT_DIR: &str = "proofs/ballots";
 
-/// Usage: `cargo run --release [-- <tree depth>]` (default 3, i.e. 8 voters).
+/// Usage: `cargo run --release [-- <tree depth> [<turnout>]]` (default depth 3, i.e. 8 voters;
+/// default turnout: every voter, at most `2^MAX_TURNOUT_DEPTH`).
 fn main() {
     let depth: usize = match std::env::args().nth(1) {
         Some(a) => a.parse().ok().filter(|&d| depth_supported(d)).unwrap_or_else(|| {
@@ -19,14 +20,25 @@ fn main() {
         }),
         None => DEFAULT_DEPTH,
     };
-    let num_voters = 1usize << depth;
+    let registered = 1usize << depth;
+    let max_turnout = registered.min(1 << MAX_TURNOUT_DEPTH);
+    let num_voters: usize = match std::env::args().nth(2) {
+        Some(a) => a.parse().ok().filter(|&k| (1..=max_turnout).contains(&k)).unwrap_or_else(|| {
+            eprintln!("turnout must be an integer in 1..={max_turnout}");
+            std::process::exit(2)
+        }),
+        None => max_turnout,
+    };
     let num_cols = num_cols(depth);
 
     println!("== Registration (tree depth {depth}) ==");
     let registrar = Registrar::new();
     let (voters, tree, signed) = registrar.register_with_depth(ELECTION_ID, depth);
-    for v in &voters {
+    for v in voters.iter().take(8) {
         println!("  leaf[{}] = {}", v.index, digest_hex(&tree.leaf(v.index)));
+    }
+    if registered > 8 {
+        println!("  … {} more leaves", registered - 8);
     }
     println!("  root     = {}", digest_hex(&signed.root));
     println!(
@@ -37,7 +49,10 @@ fn main() {
     let mut ballot_box =
         BallotBox::new(signed.clone(), &registrar.verifying_key()).expect("root signature valid");
 
-    println!("\n== Voting ({num_voters} voters, trace {TRACE_ROWS}x{num_cols}) ==");
+    // Voters spread over the whole tree, not just its left edge.
+    let step = registered / num_voters;
+    let voters: Vec<_> = voters.into_iter().step_by(step).take(num_voters).collect();
+    println!("\n== Voting ({num_voters} of {registered} voters, trace {TRACE_ROWS}x{num_cols}) ==");
     let mut ballots = Vec::new();
     let mut saved = Vec::new();
     for v in &voters {
@@ -69,8 +84,9 @@ fn main() {
 
     println!("\n== Attacks ==");
     println!("  replaying voter 0's ballot: {:?}", ballot_box.submit(&ballots[0]));
-    let fresh = cast_ballot(&voters[1], &tree, &signed, 2).expect("proving failed");
-    println!("  voter 1 votes again (new proof): {:?}", ballot_box.submit(&fresh));
+    let again = voters.last().expect("at least one voter");
+    let fresh = cast_ballot(again, &tree, &signed, 2).expect("proving failed");
+    println!("  voter {} votes again (new proof): {:?}", again.index, ballot_box.submit(&fresh));
 
     println!("\n== Re-verify stored proof ==");
     let path = &saved[0];
@@ -93,57 +109,85 @@ fn main() {
     }
 }
 
-/// Recursive `2^depth` -> 1 aggregation plus each voter's receipt self-check.
+/// Sort, group and recursively aggregate all ballots, merge the groups, verify with
+/// independently derived keys, then each voter's receipt self-check.
 #[cfg(feature = "aggregation")]
 fn aggregate_demo(
     ballot_box: &voter_stark::ballot::BallotBox,
     signed: &voter_stark::registry::SignedRoot,
     voters: &[voter_stark::registry::Voter],
 ) {
-    use voter_stark::aggregate::{AggregateVerifier, aggregate, serialize_agg};
+    use voter_stark::aggregate::{AggregateVerifier, serialize_agg};
+    use voter_stark::election::{self, Options, options_for_budget};
     use voter_stark::hash::nullifier;
-    use voter_stark::receipts::verify_receipt;
+    use voter_stark::receipts::verify_receipt_in;
 
     let depth = signed.depth();
-    println!("\n== Recursive aggregation ({} proofs -> 1) ==", 1usize << depth);
-    let t = Instant::now();
-    let bundle = aggregate(ballot_box.accepted(), signed).expect("aggregation failed");
-    let bytes = serialize_agg(&bundle.proof);
+    let n = ballot_box.accepted().len();
+    let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
+    let (group_depth, parallel, merge) = options_for_budget(24.0, n, cores);
+    let opts = Options { max_group_depth: group_depth, parallel, merge, ..Default::default() };
+    let plan = election::Plan::new(n, group_depth).expect("turnout");
     println!(
-        "  aggregate proof {} KiB in {} ms",
-        bytes.len() / 1024,
-        t.elapsed().as_millis()
+        "\n== Recursive aggregation ({n} proofs -> {} group(s) of {} slots{}) ==",
+        plan.groups,
+        plan.slots(),
+        if merge && plan.groups > 1 { " -> merged into 1" } else { "" }
     );
-    let st = &bundle.statement;
+    let t = Instant::now();
+    let on = |e: election::Event<'_>| match e {
+        election::Event::Stage(s) => println!("  {s}"),
+        election::Event::GroupDone { index, of, ms, .. } => println!("  group {}/{of}: {:.0} s", index + 1, ms / 1000.0),
+        election::Event::Merge { level, index, of } => println!("  merge level {level}: {}/{of}", index + 1),
+    };
+    let agg = election::aggregate_election(ballot_box.accepted(), &signed.root, signed.election_id, depth, &opts, &on)
+        .expect("aggregation failed");
+    let st = agg.statement;
+    let final_proof = match &agg.merged {
+        Some(tree) => serialize_agg(&tree.root().proof),
+        None => serialize_agg(&agg.groups[0].proof),
+    };
+    println!("  done in {} ms; final proof {} KiB", t.elapsed().as_millis(), final_proof.len() / 1024);
     let hex: String = st
-        .receipt_root
+        .receipt_commitment()
         .iter()
         .map(|x| format!("{:08x}", p3_field::PrimeField32::as_canonical_u32(x)))
         .collect();
     let path = format!("{PROOF_DIR}/aggregate-{hex}.bin");
     std::fs::create_dir_all(PROOF_DIR).expect("creating proof dir");
-    std::fs::write(&path, &bytes).expect("saving aggregate proof");
+    std::fs::write(&path, &final_proof).expect("saving aggregate proof");
     println!("  saved {path}");
-    println!("  receipt root = {} | tally {:?}", digest_hex(&st.receipt_root), st.tally);
+    println!("  receipt commitment = {} | tally {:?}", digest_hex(&st.receipt_commitment()), st.tally());
     let t = Instant::now();
-    let verifier = AggregateVerifier::derive_for(depth).expect("verifier key");
-    println!("  auditor derives verifier key: {} ms", t.elapsed().as_millis());
+    let key = AggregateVerifier::derive_group(depth, agg.plan.group_depth).expect("verifier key");
+    println!("  auditor derives group key: {} ms", t.elapsed().as_millis());
     let t = Instant::now();
-    let result = verifier.verify(&bundle.proof, st);
-    println!("  auditor verifies aggregate: {:?} ({} ms)", result, t.elapsed().as_millis());
+    let groups: Vec<_> = agg.groups.iter().map(|g| (voter_stark::aggregate::deserialize_agg(&serialize_agg(&g.proof)).unwrap(), g.statement)).collect();
+    let result = election::verify_groups(&key, &groups).and_then(|s| {
+        s.check_election(&signed.root, signed.election_id).map_err(voter_stark::aggregate::AggregateError::Chain)
+    });
+    println!("  auditor verifies {} group proof(s) and their chain: {:?} ({} ms)", groups.len(), result.is_ok(), t.elapsed().as_millis());
     assert!(result.is_ok());
-    assert_eq!(st.tally, ballot_box.tally);
-    for v in voters {
+    if let Some(tree) = &agg.merged {
+        let t = Instant::now();
+        let levels: Vec<Vec<_>> = tree.levels.iter().map(|l| l.iter().map(|n| (n.proof.clone(), n.statement)).collect()).collect();
+        let r = voter_stark::merge::verify_tree(&key, &levels);
+        println!("  auditor rebuilds merge keys and verifies the merged proof: {:?} ({} ms)", r.is_ok(), t.elapsed().as_millis());
+        assert_eq!(r.expect("merged proof verifies"), st);
+    }
+    assert_eq!(st.tally(), ballot_box.tally);
+    let roots = agg.group_roots();
+    for v in voters.iter().take(8) {
         let nf = nullifier(&v.secret, ELECTION_ID);
-        let path = bundle.receipts.path(bundle.receipts.index_of(&nf).expect("ballot included"));
+        let (g, path) = agg.receipt(&nf).expect("ballot included");
         let vote = (v.index as u32) % NUM_CANDIDATES;
         println!(
-            "  voter {} checks own receipt (vote {}): {} | claiming vote {} instead: {}",
+            "  voter {} checks own receipt (vote {}, group {g}): {} | claiming vote {} instead: {}",
             v.index,
             vote,
-            verify_receipt(&nf, vote, &path, &st.receipt_root),
+            verify_receipt_in(&nf, vote, &path, g, &roots, &st.receipt_commitment()),
             (vote + 1) % NUM_CANDIDATES,
-            verify_receipt(&nf, (vote + 1) % NUM_CANDIDATES, &path, &st.receipt_root),
+            verify_receipt_in(&nf, (vote + 1) % NUM_CANDIDATES, &path, g, &roots, &st.receipt_commitment()),
         );
     }
 }

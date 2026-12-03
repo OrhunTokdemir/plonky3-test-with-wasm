@@ -944,3 +944,26 @@ details.details[open] > div {
 .published h4 {
   margin: 4px 0 6px;
 }
+
+/* Confirmation dialog (experimental depths) */
+dialog.confirm {
+  max-width: 520px;
+  border: 2px solid var(--warn);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  padding: 18px 22px;
+}
+dialog.confirm::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+dialog.confirm h3 {
+  margin-top: 0;
+  color: var(--warn);
+}
+dialog.confirm .confirm-body {
+  margin-bottom: 14px;
+}
+.depth-group {
+  font-weight: 600;
+}

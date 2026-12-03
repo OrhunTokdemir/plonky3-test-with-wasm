@@ -6,8 +6,9 @@
 
 import { TESTS, type BallotAttack, type BatchAttack, type PackageAttack, type ReceiptAttack } from "./tests";
 import { fmtMs } from "./format";
+import { DEFAULT_BUDGET_GB } from "./estimates";
 import {
-  AGG_PV, FIELD_P, NUM_CANDIDATES, emptyBallots, type AggResult, type AppState, type AttackRow, type AttackStage,
+  FIELD_P, NUM_CANDIDATES, emptyBallots, statementParts, type AggResult, type AppState, type AttackRow, type AttackStage,
   type BenchRow, type ElectionState, type JobState, type LogLevel, type Stage, type SweepRow,
 } from "./types";
 import { CancelledError, HttpError, call, errText, fetchJson, sleep, spawn, step, terminate } from "./workers";
@@ -51,14 +52,14 @@ export function beaconStopJobs() {
 }
 
 type BallotData = { nullifier: Uint32Array | number[]; proof: Uint8Array; vote: number };
-type Foreign = { depth: number; electionId: number; root: number[]; rootSignature: number[]; registrarKey: number[]; paths: number[][]; ballot: BallotData };
+type Foreign = { depth: number; electionId: number; root: number[]; rootSignature: number[]; registrarKey: number[]; path: number[]; ballot: BallotData };
 
 /** What a voter device receives over a possibly hostile channel. */
 export type ElectionPackage = { electionId: number; depth: number; root: number[]; rootSignature: number[]; registrarKey: number[] };
 /** What the registrar publishes on a trusted channel (e.g. the official election website). */
 export type Pinned = { fingerprint: string; electionId: number };
 
-type SetupReply = { electionId: number; depth: number; root: number[]; rootSignature: number[]; registrarKey: number[]; fingerprint: string; paths: number[][]; secrets: Uint32Array };
+type SetupReply = { electionId: number; depth: number; root: number[]; rootSignature: number[]; registrarKey: number[]; fingerprint: string; paths: Record<number, number[]>; secrets: Uint32Array };
 const pkgOf = (r: SetupReply | ElectionState): ElectionPackage => ({ electionId: r.electionId, depth: r.depth, root: r.root, rootSignature: r.rootSignature, registrarKey: r.registrarKey });
 const pinnedOf = (r: SetupReply | ElectionState): Pinned => ({ fingerprint: r.fingerprint, electionId: r.electionId });
 const secretOf = (secrets: ArrayLike<number>, voter: number) => Array.from(secrets).slice(voter * 8, voter * 8 + 8);
@@ -159,7 +160,24 @@ function randomDigest(): number[] {
 // ---------------------------------------------------------------------------------------------
 // 1. Setup
 
-export async function createElection(S: Session, depth: number) {
+/** `turnout` voters spread evenly over the `2^depth` registered ones (sorted, distinct). */
+export function participantsOf(depth: number, turnout: number): number[] {
+  const n = 2 ** depth;
+  const k = Math.max(1, Math.min(turnout, n));
+  return Array.from({ length: k }, (_, i) => Math.floor((i * n) / k));
+}
+
+/** Voter `voter`'s Merkle path; fetched from the registrar (coordinator) if this voter was not a participant. */
+async function pathOf(S: Session, voter: number): Promise<number[]> {
+  const e = S.state.election!;
+  if (!e.paths[voter]) e.paths[voter] = (await call(S.coord!, { cmd: "paths", voters: [voter] })).paths[voter];
+  return e.paths[voter];
+}
+
+/** Batch index of each participant, in order. */
+const batchIndex = (e: ElectionState) => new Map(e.participants.map((v, i) => [v, i]));
+
+export async function createElection(S: Session, depth: number, turnout = 2 ** depth) {
   if (S.coord) release(S, S.coord);
   S.coord = undefined;
   S.data = {};
@@ -175,15 +193,17 @@ export async function createElection(S: Session, depth: number) {
   const coord = worker(S);
   const ping = await step("load wasm", () => call(coord, { cmd: "ping" }));
   log(S, "setup", `wasm loaded in the coordinator worker (${fmtMs(ping.ms)})`);
-  const r = await step(`create depth-${depth} election`, () => call(coord, { cmd: "setup", depth }));
+  const participants = participantsOf(depth, turnout);
+  const r = await step(`create depth-${depth} election`, () => call(coord, { cmd: "setup", depth, voters: participants }));
   S.coord = coord;
   const voters = 2 ** r.depth;
   st.election = {
     depth: r.depth, voters, electionId: r.electionId, root: r.root, rootSignature: r.rootSignature,
     secrets: Array.from(r.secrets as Uint32Array), leaves: Array.from(r.leaves as Uint32Array),
-    registrarKey: r.registrarKey, fingerprint: r.fingerprint, paths: r.paths, setupMs: r.ms, createdAt: Date.now(),
+    registrarKey: r.registrarKey, fingerprint: r.fingerprint, participants, paths: r.paths, setupMs: r.ms, createdAt: Date.now(),
   };
   log(S, "setup", `registered ${voters} voters in a depth-${r.depth} Poseidon2 Merkle tree; ML-DSA-65 signed (election ${r.electionId}, depth, root) in ${fmtMs(r.ms)}`);
+  if (participants.length < voters) log(S, "setup", `${participants.length} of the ${voters} registered voters will vote in this run (spread over the tree)`);
   log(S, "setup", `published registrar key fingerprint (SHA-256 of the ML-DSA-65 public key): ${r.fingerprint}`);
 }
 
@@ -196,7 +216,7 @@ export async function proveAll(S: Session, workers: number, pattern: string) {
   if (!e || !S.coord) throw new Error("create an election first");
   const coord = S.coord;
   const b = S.state.ballots;
-  const todo = Array.from({ length: e.voters }, (_, v) => v).filter((v) => !b.rows[v] || !ok(b.rows[v].result));
+  const todo = e.participants.filter((v) => !b.rows[v] || !ok(b.rows[v].result));
   if (!todo.length) {
     log(S, "ballots", "every voter already has an accepted ballot");
     return;
@@ -242,15 +262,21 @@ export async function proveAll(S: Session, workers: number, pattern: string) {
   log(S, "ballots", `done: ${todo.length} ballot(s) in ${fmtMs(b.wallMs)} (${((todo.length / b.wallMs) * 1000).toFixed(2)} proofs/s); tally ${b.tally.map((x, c) => `c${c}=${x}`).join(" ")}`);
 }
 
-/** 1 worker vs N workers, each in a throwaway election of the given depth. */
+/** Ballots proven per benchmark run (deep trees have far more voters than that). */
+export const BENCH_BALLOTS = 32;
+
+/** 1 worker vs N workers, each in a throwaway election of the given depth (at most BENCH_BALLOTS ballots). */
 export async function benchmark(S: Session, workers: number, depth: number) {
   const rows: BenchRow[] = [];
+  // Earlier runs at other depths stay, so depths can be compared; a rerun replaces its depth.
+  const keep = S.state.benchmark.filter((x) => x.depth !== depth);
   for (const n of workers > 1 ? [1, workers] : [1]) {
     checkCancel(S);
     const coord = worker(S);
     await step("load wasm", () => call(coord, { cmd: "ping" }));
-    const r = (await step("create throwaway election", () => call(coord, { cmd: "setup", depth }))) as unknown as SetupReply & { ms: number };
-    const voters = 2 ** r.depth;
+    const who = participantsOf(depth, BENCH_BALLOTS);
+    const r = (await step("create throwaway election", () => call(coord, { cmd: "setup", depth, voters: who }))) as unknown as SetupReply & { ms: number };
+    const voters = who.length;
     const pool = Array.from({ length: Math.min(n, voters) }, () => worker(S));
     await Promise.all(pool.map((w) => call(w, { cmd: "ping" })));
     log(S, "ballots", `benchmark: ${voters} ballots on ${pool.length} worker(s)…`);
@@ -262,7 +288,7 @@ export async function benchmark(S: Session, workers: number, depth: number) {
       pool.map(async (w) => {
         while (next < voters) {
           checkCancel(S);
-          const voter = next++;
+          const voter = who[next++];
           const p = await step(`benchmark prove voter ${voter}`, () => call(w, { cmd: "prove", pkg: pkgOf(r), pinned: pinnedOf(r), secret: secretOf(r.secrets, voter), path: r.paths[voter], vote: voter % NUM_CANDIDATES }));
           if (p.refused) throw new Error(`voter device refused: ${refusalText(p.refused)}`);
           const v = await step(`benchmark verify voter ${voter}`, () => call(coord, { cmd: "submit", nullifier: p.nullifier, vote: voter % NUM_CANDIDATES, proof: p.proof }));
@@ -273,13 +299,13 @@ export async function benchmark(S: Session, workers: number, depth: number) {
     );
     const wallMs = performance.now() - t0;
     const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
-    const row = { label: n === 1 ? "sequential" : "parallel", workers: pool.length, ballots: voters, wallMs, proofsPerSec: (voters / wallMs) * 1000, proveAvgMs: avg(prove), verifyAvgMs: avg(verify) };
+    const row: BenchRow = { label: n === 1 ? "sequential" : "parallel", workers: pool.length, ballots: voters, wallMs, proofsPerSec: (voters / wallMs) * 1000, proveAvgMs: avg(prove), verifyAvgMs: avg(verify), depth, setupMs: r.ms };
     rows.push(row);
     log(S, "ballots", `benchmark ${row.label}: ${voters} ballots on ${row.workers} worker(s) in ${fmtMs(wallMs)} (${row.proofsPerSec.toFixed(2)} proofs/s)`);
     pool.forEach((w) => release(S, w));
     release(S, coord);
   }
-  S.state.benchmark = rows;
+  S.state.benchmark = [...keep, ...rows].sort((a, b) => (a.depth ?? 0) - (b.depth ?? 0));
   S.notify();
 }
 
@@ -302,6 +328,7 @@ function finishAttack(S: Session, row: AttackRow, rejected: boolean, result: str
 /** A fresh valid ballot for `voter` of the current election (not submitted). */
 async function proveFresh(S: Session, voter: number, vote: number, secrets?: number[]): Promise<BallotData> {
   const e = S.state.election!;
+  const path = secrets ? [] : await pathOf(S, voter);
   const w = worker(S);
   try {
     await call(w, { cmd: "ping" });
@@ -309,7 +336,7 @@ async function proveFresh(S: Session, voter: number, vote: number, secrets?: num
     const p = await step(`prove attack ballot for voter ${voter}`, () =>
       secrets
         ? call(w, { cmd: "proveUnchecked", secrets, electionId: e.electionId, depth: e.depth, index: voter, vote })
-        : call(w, { cmd: "prove", pkg: pkgOf(e), pinned: pinnedOf(e), secret: secretOf(e.secrets, voter), path: e.paths[voter], vote }),
+        : call(w, { cmd: "prove", pkg: pkgOf(e), pinned: pinnedOf(e), secret: secretOf(e.secrets, voter), path, vote }),
     );
     if (p.refused) throw new Error(`voter device refused: ${refusalText(p.refused)}`);
     return { nullifier: p.nullifier, proof: p.proof, vote };
@@ -324,12 +351,12 @@ async function foreignElection(S: Session, depth: number): Promise<Foreign> {
   const w = worker(S);
   try {
     await call(w, { cmd: "ping" });
-    const r = (await step(`create other depth-${depth} election`, () => call(w, { cmd: "setup", depth }))) as unknown as SetupReply;
+    const r = (await step(`create other depth-${depth} election`, () => call(w, { cmd: "setup", depth, voters: [0] }))) as unknown as SetupReply;
     const p = await step("prove ballot in other election", () => call(w, { cmd: "prove", pkg: pkgOf(r), pinned: pinnedOf(r), secret: secretOf(r.secrets, 0), path: r.paths[0], vote: 0 }));
     if (p.refused) throw new Error(`voter device refused: ${refusalText(p.refused)}`);
     log(S, "attacks", `created a second, independent depth-${depth} election (other registrar key and root) and proved one ballot in it`);
     return (S.foreign[depth] = {
-      depth, electionId: r.electionId, root: r.root, rootSignature: r.rootSignature, registrarKey: r.registrarKey, paths: r.paths,
+      depth, electionId: r.electionId, root: r.root, rootSignature: r.rootSignature, registrarKey: r.registrarKey, path: r.paths[0],
       ballot: { nullifier: p.nullifier, proof: p.proof, vote: 0 },
     });
   } finally {
@@ -417,7 +444,7 @@ export async function ballotAttack(S: Session, kind: BallotAttack, voter: number
         break;
       }
       case "otherDepth": {
-        const d = e.depth < 5 ? e.depth + 1 : e.depth - 1;
+        const d = e.depth > 1 ? e.depth - 1 : e.depth + 1;
         const f = await foreignElection(S, d);
         result = `(depth-${d} ballot) ` + (await submitAttack(S, f.ballot));
         break;
@@ -473,7 +500,7 @@ export async function packageAttack(S: Session, kind: PackageAttack, voter: numb
     }
     let pkg: ElectionPackage = pkgOf(e);
     let secret = secretOf(e.secrets, voter);
-    let path = e.paths[voter];
+    let path = await pathOf(S, voter);
     switch (kind) {
       case "alteredRoot":
         pkg = { ...pkg, root: pkg.root.map((x, i) => (i === 0 ? (x + 1) % FIELD_P : x)) };
@@ -483,9 +510,9 @@ export async function packageAttack(S: Session, kind: PackageAttack, voter: numb
         // entries are theirs), signs it with their own key and ships that key.
         const leaves = e.leaves.slice();
         for (let i = 0; i < e.voters; i++) if (i !== voter) randomDigest().forEach((x, j) => (leaves[i * 8 + j] = x));
-        const r = await step("build rogue registrar package", () => call(w, { cmd: "roguePackage", leaves, electionId: e.electionId, depth: e.depth }));
+        const r = await step("build rogue registrar package", () => call(w, { cmd: "roguePackage", leaves, electionId: e.electionId, depth: e.depth, voter }));
         pkg = { ...pkg, root: r.root, rootSignature: r.rootSignature, registrarKey: r.registrarKey };
-        path = r.paths[voter];
+        path = r.path;
         break;
       }
       case "otherRegistrar": {
@@ -497,7 +524,7 @@ export async function packageAttack(S: Session, kind: PackageAttack, voter: numb
         pkg = { ...pkg, electionId: pkg.electionId + 1 };
         break;
       case "otherDepth":
-        pkg = { ...pkg, depth: e.depth < 5 ? e.depth + 1 : e.depth - 1 };
+        pkg = { ...pkg, depth: e.depth > 1 ? e.depth - 1 : e.depth + 1 };
         break;
       case "flippedSignature": {
         const sig = pkg.rootSignature.slice();
@@ -509,7 +536,7 @@ export async function packageAttack(S: Session, kind: PackageAttack, voter: numb
         pkg = { ...pkg, rootSignature: pkg.rootSignature.slice(0, pkg.rootSignature.length >> 1) };
         break;
       case "wrongPath":
-        path = (await foreignElection(S, e.depth)).paths[voter];
+        path = (await foreignElection(S, e.depth)).path;
         break;
       case "swappedSecret":
         secret = secretOf(e.secrets, (voter + 1) % e.voters);
@@ -532,19 +559,28 @@ export async function packageAttack(S: Session, kind: PackageAttack, voter: numb
 // ---------------------------------------------------------------------------------------------
 // 3. Aggregation (native, background server job)
 
+/** Every participant's accepted ballot, in participant order (copies, safe to modify). */
 function batchFromData(S: Session) {
   const e = S.state.election!;
-  return Array.from({ length: e.voters }, (_, v) => {
+  return e.participants.map((v) => {
     const b = S.data[v];
     if (!b) throw new Error(`voter ${v} has no accepted ballot; prove all ballots first`);
-    return { nullifier: Array.from(b.nullifier), vote: b.vote, proof: Array.from(b.proof) };
+    return { nullifier: Array.from(b.nullifier), vote: b.vote, proof: Uint8Array.from(b.proof) };
   });
+}
+
+/** Base64 of proof bytes: a quarter of the size of a JSON byte array (1024 ballots ≈ 170 MB instead of 500). */
+function base64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
 }
 
 type Batch = ReturnType<typeof batchFromData>;
 
 async function submitJob(S: Session, stage: Stage, body: Record<string, unknown>): Promise<{ ok: true; jobId: string } | { ok: false; status: number; error: string }> {
-  const text = JSON.stringify({ ...body, keepAlive: jobOptions.keepAlive });
+  const ballots = (body.ballots as { proof: Uint8Array }[]).map((b) => ({ ...b, proof: base64(b.proof) }));
+  const text = JSON.stringify({ ...body, ballots, keepAlive: jobOptions.keepAlive });
   log(S, stage, `uploading ${(body.ballots as unknown[]).length} ballots (${(text.length / 1024 / 1024).toFixed(1)} MiB) to /api/aggregate`);
   const { status, body: out } = await step("start aggregation job", () => fetchJson("/api/aggregate", { method: "POST", headers: { "content-type": "application/json" }, body: text }));
   if (!out.ok) return { ok: false, status, error: out.error };
@@ -623,12 +659,22 @@ function newJob(jobId: string, purpose: JobState["purpose"]): JobState {
   return { jobId, purpose, status: "queued", stage: "queued", stages: [], elapsedMs: 0, retries: 0 };
 }
 
-/** Honest aggregate of all accepted ballots, then every voter's receipt check. */
-export async function aggregate(S: Session, opts: { aggregateAttacks: boolean; receipts?: boolean }): Promise<AggResult> {
+/** Server options of the honest aggregate (set by the page). */
+export const aggOptions = { budgetGb: DEFAULT_BUDGET_GB, merge: true };
+
+/**
+ * Honest aggregate of all accepted ballots, then every voter's receipt check. With `resumeOf`, the
+ * server reuses the group proofs that earlier job already finished (same ballots).
+ */
+export async function aggregate(S: Session, opts: { aggregateAttacks: boolean; receipts?: boolean; resumeOf?: string; maxGroupDepth?: number }): Promise<AggResult> {
   const e = S.state.election;
   if (!e) throw new Error("create an election first");
   const ballots = batchFromData(S);
-  const started = await submitJob(S, "aggregation", { root: e.root, rootSignature: e.rootSignature, registrarKey: e.registrarKey, electionId: e.electionId, depth: e.depth, ballots, aggregateAttacks: opts.aggregateAttacks });
+  const started = await submitJob(S, "aggregation", {
+    root: e.root, rootSignature: e.rootSignature, registrarKey: e.registrarKey, electionId: e.electionId, depth: e.depth, ballots,
+    aggregateAttacks: opts.aggregateAttacks, budgetGb: aggOptions.budgetGb, merge: aggOptions.merge, resumeOf: opts.resumeOf, maxGroupDepth: opts.maxGroupDepth,
+  });
+  if (opts.resumeOf) log(S, "aggregation", `resuming: finished groups of job ${opts.resumeOf.slice(0, 8)} are reused if they match these ballots`);
   if (!started.ok) throw new Error(`start aggregation job: HTTP ${started.status}: ${started.error}`);
   S.state.agg = { ...newJob(started.jobId, "aggregate"), ballotBoxTally: S.state.ballots.tally };
   S.state.receipts = undefined;
@@ -643,7 +689,11 @@ export async function followAggregate(S: Session, withAttacks = false, receipts 
   if (body.status === "error") throw new Error(`aggregation job failed on the server: ${body.error}`);
   const r = body.result as AggResult;
   agg.result = r;
-  log(S, "aggregation", `aggregate proof: ${(r.proofBytes / 1024).toFixed(0)} KiB in ${fmtMs(r.aggregateMs)}; independent verifier (key derived in ${fmtMs(r.deriveMs)}): ${r.verify}${r.peakRssKb ? `; peak RAM ${(r.peakRssKb / 1024 / 1024).toFixed(2)} GiB` : ""}`, r.verify === "Ok(())" ? "info" : "error");
+  const groups = r.groups?.length ?? 1;
+  log(S, "aggregation", `${groups} group proof(s) in ${fmtMs(r.aggregateMs)}${r.merged ? `, merged into one in ${fmtMs(r.merged.mergeMs)}` : ""}; final proof ${(r.proofBytes / 1024).toFixed(0)} KiB; independent verifier (key derived in ${fmtMs(r.deriveMs)}): ${r.verify}${r.merged ? `, merge tree: ${r.merged.verify}` : ""}${r.peakRssKb ? `; peak RAM ${(r.peakRssKb / 1024 / 1024).toFixed(2)} GiB` : ""}`, r.verify === "Ok(())" ? "info" : "error");
+  const count = statementParts(r.statement).count;
+  const accepted = Object.keys(S.data).length;
+  if (S.state.election && !agg.loaded) log(S, "aggregation", `the proof counts ${count} ballot(s); the ballot box accepted ${accepted}${count === accepted ? " ✓" : " ✗ (a ballot is missing!)"}`, count === accepted ? "info" : "error");
   for (const a of r.attacks ?? []) {
     const row = startAttack(S, "aggregate", a.name, "verifier rejects");
     finishAttack(S, row, a.rejected, a.detail);
@@ -654,13 +704,14 @@ export async function followAggregate(S: Session, withAttacks = false, receipts 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Depth sweep: for each depth, a fresh election, all ballots, one aggregate (no receipts).
+// Group-size sweep: for each depth, a fresh election where all 2^depth voters vote, aggregated in
+// one group of 2^depth slots (no receipts).
 
 export async function depthSweep(S: Session, depths: number[], workers: number, onRow: (row: SweepRow) => void) {
   for (const depth of depths) {
     checkCancel(S);
-    log(S, "aggregation", `depth sweep: depth ${depth} (${2 ** depth} voters)`);
-    await createElection(S, depth);
+    log(S, "aggregation", `group-size sweep: ${2 ** depth} ballots in one group (depth ${depth})`);
+    await createElection(S, depth, 2 ** depth);
     await proveAll(S, workers, "roundrobin");
     if (!Object.values(S.state.ballots.rows).every((x) => ok(x.result))) throw new Error(`depth ${depth}: not every ballot was accepted`);
     const r = await aggregate(S, { aggregateAttacks: false, receipts: false });
@@ -668,7 +719,7 @@ export async function depthSweep(S: Session, depths: number[], workers: number, 
     onRow({
       depth, voters: 2 ** depth, proveWallMs: S.state.ballots.wallMs ?? 0, aggregateMs: r.aggregateMs, deriveMs: r.deriveMs, verifyMs: r.verifyMs,
       jobMs: agg.startedAt && agg.finishedAt ? agg.finishedAt - agg.startedAt : r.aggregateMs + r.deriveMs + r.verifyMs,
-      proofBytes: r.proofBytes, peakRssKb: r.peakRssKb, verify: r.verify,
+      proofBytes: r.proofBytes, peakRssKb: r.peakRssKb, verify: r.verify, ram: r.ram,
     });
   }
 }
@@ -681,7 +732,7 @@ export async function loadJob(S: Session, jobId: string) {
   if (body.status === "error") throw new Error(`job ${jobId} failed on the server: ${body.error}`);
   S.state.agg.result = body.result;
   log(S, "aggregation", `loaded job ${jobId}: ${body.ballots} ballots (depth ${body.depth}), verify ${body.result.verify}`);
-  const mine = S.state.election && S.state.election.depth === body.depth && body.result.statement.slice(0, 8).every((x: number, i: number) => x === S.state.election!.root[i]);
+  const mine = S.state.election && S.state.election.depth === body.depth && statementParts(body.result.statement).root.every((x: number, i: number) => x === S.state.election!.root[i]);
   if (mine && Object.keys(S.data).length === body.ballots) {
     S.state.agg.loaded = false;
     await checkReceipts(S);
@@ -699,6 +750,7 @@ export async function batchAttack(S: Session, kind: BatchAttack, k: number, skip
   try {
     let ballots: Batch = batchFromData(S);
     let root = e.root;
+    let maxGroupDepth: number | undefined;
     switch (kind) {
       case "tamperedProof":
         ballots[k].proof[ballots[k].proof.length >> 1] ^= 1;
@@ -707,11 +759,23 @@ export async function batchAttack(S: Session, kind: BatchAttack, k: number, skip
         ballots[k].vote = (ballots[k].vote + 1) % NUM_CANDIDATES;
         break;
       case "duplicate":
-        ballots[k] = { ...ballots[(k + e.voters - 1) % e.voters] };
+        ballots[k] = { ...ballots[(k + ballots.length - 1) % ballots.length] };
         break;
+      case "duplicateAcrossGroups": {
+        // The server sorts by nullifier key (limbs 0, 1) and fills groups of 2 in order. Copying
+        // the highest-key ballot over another puts the two copies last: [.., top | top] when the
+        // batch has an odd size, so they sit in different groups.
+        if (ballots.length < 3 || ballots.length % 2 === 0) throw new Error("needs an odd number of at least 3 ballots (the default test election has 3)");
+        const keyLess = (a: number[], b: number[]) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+        const top = ballots.reduce((m, b, i) => (keyLess(ballots[m].nullifier, b.nullifier) ? i : m), 0);
+        const victim = top === 0 ? 1 : 0;
+        ballots[victim] = { ...ballots[top], proof: ballots[top].proof.slice() };
+        maxGroupDepth = 1;
+        break;
+      }
       case "otherElection": {
         const f = await foreignElection(S, e.depth);
-        ballots[k] = { nullifier: Array.from(f.ballot.nullifier), vote: f.ballot.vote, proof: Array.from(f.ballot.proof) };
+        ballots[k] = { nullifier: Array.from(f.ballot.nullifier), vote: f.ballot.vote, proof: Uint8Array.from(f.ballot.proof) };
         break;
       }
       case "wrongRoot":
@@ -723,7 +787,7 @@ export async function batchAttack(S: Session, kind: BatchAttack, k: number, skip
     }
     // "Circuit alone" skips every native check, the registrar signature check included, so the
     // bad batch really reaches the recursive circuit.
-    const started = await submitJob(S, "attacks", { root, rootSignature: e.rootSignature, registrarKey: skipPrechecks ? undefined : e.registrarKey, electionId: e.electionId, depth: e.depth, ballots, skipPrechecks });
+    const started = await submitJob(S, "attacks", { root, rootSignature: e.rootSignature, registrarKey: skipPrechecks ? undefined : e.registrarKey, electionId: e.electionId, depth: e.depth, ballots, skipPrechecks, maxGroupDepth, merge: false });
     if (!started.ok) {
       finishAttack(S, row, true, `rejected by the API (HTTP ${started.status}): ${started.error}`);
       return row;
@@ -732,7 +796,13 @@ export async function batchAttack(S: Session, kind: BatchAttack, k: number, skip
     S.state.attackJob = job;
     const body = await step(`poll attack job ${job.jobId}`, () => pollJob(S, job, "attacks"));
     if (body.status === "error") finishAttack(S, row, true, `job failed: ${body.error}`);
-    else finishAttack(S, row, false, `job SUCCEEDED and produced an aggregate (${body.result?.verify})`);
+    else if (kind === "missingBallot") {
+      // Any turnout is a valid aggregate, so a dropped ballot is caught by comparing: the proof's
+      // public count must equal what the ballot box accepted, and the dropped voter finds no receipt.
+      const count = statementParts(body.result.statement).count;
+      const accepted = Object.keys(S.data).length;
+      finishAttack(S, row, count !== accepted, count !== accepted ? `detected: the aggregate proves ${count} ballots, the ballot box accepted ${accepted} (and voter ${e.participants[k]} finds no receipt)` : `NOT detected: the proof claims ${count} ballots`);
+    } else finishAttack(S, row, false, `job SUCCEEDED and produced an aggregate (${body.result?.verify})`);
     return row;
   } catch (err) {
     row.result = `could not run: ${errText(err)}`;
@@ -747,8 +817,8 @@ export async function checkReceipts(S: Session) {
   const r = S.state.agg?.result;
   const e = S.state.election;
   if (!r || !e) throw new Error("no finished aggregate");
-  const root = r.statement.slice(AGG_PV.RECEIPT_ROOT, AGG_PV.RECEIPT_ROOT + 8);
-  const rows = Array.from({ length: e.voters }, (_, voter) => ({ voter, vote: S.data[voter]?.vote ?? -1, ok: null as boolean | null, ms: 0 }));
+  const rows = e.participants.map((voter) => ({ voter, vote: S.data[voter]?.vote ?? -1, ok: null as boolean | null, ms: 0 }));
+  const at = batchIndex(e);
   S.state.receipts = rows;
   const w = worker(S);
   try {
@@ -756,16 +826,21 @@ export async function checkReceipts(S: Session) {
     for (const row of rows) {
       checkCancel(S);
       const b = S.data[row.voter];
-      const res = await step(`receipt check voter ${row.voter}`, () => call(w, { cmd: "checkReceipt", nullifier: b.nullifier, vote: b.vote, path: r.receipts[row.voter], receiptRoot: root }));
+      const res = await step(`receipt check voter ${row.voter}`, () => call(w, { cmd: "checkReceipt", ...receiptOf(r, at.get(row.voter)!), nullifier: b.nullifier, vote: b.vote }));
       row.ok = res.found;
       row.ms = res.ms;
       S.notify();
     }
     const good = rows.filter((x) => x.ok).length;
-    log(S, "receipts", `${good}/${rows.length} voters found their own (nullifier, vote) under the receipt root`, good === rows.length ? "info" : "error");
+    log(S, "receipts", `${good}/${rows.length} voters found their own (nullifier, vote) in their group, and the published group roots match the proven receipt commitment`, good === rows.length ? "info" : "error");
   } finally {
     release(S, w);
   }
+}
+
+/** What voter (batch index `i`) checks: their path, their group, all group roots, the proven commitment. */
+function receiptOf(r: AggResult, i: number) {
+  return { path: r.receipts[i], group: r.receiptGroups?.[i] ?? 0, groupRoots: r.groupRoots ?? [], commitment: statementParts(r.statement).commitment };
 }
 
 export async function receiptAttack(S: Session, kind: ReceiptAttack, voter: number): Promise<AttackRow> {
@@ -775,16 +850,18 @@ export async function receiptAttack(S: Session, kind: ReceiptAttack, voter: numb
   const t = info("receipt", kind);
   const row = startAttack(S, "receipts", `${t.label} (voter ${voter})`, t.expected);
   const b = S.data[voter];
-  const root = r.statement.slice(AGG_PV.RECEIPT_ROOT, AGG_PV.RECEIPT_ROOT + 8);
+  const i = batchIndex(e).get(voter);
+  if (i === undefined || !b) throw new Error(`voter ${voter} did not vote`);
+  const rc = receiptOf(r, i);
   let vote = b.vote;
-  let path = r.receipts[voter].slice();
+  let path = rc.path.slice();
   if (kind === "wrongVote") vote = (vote + 1) % NUM_CANDIDATES;
   if (kind === "corruptPath") path[0] = (path[0] + 1) % FIELD_P;
-  if (kind === "otherPath") path = r.receipts[(voter + 1) % e.voters].slice();
+  if (kind === "otherPath") path = r.receipts[(i + 1) % r.receipts.length].slice();
   const w = worker(S);
   try {
     await call(w, { cmd: "ping" });
-    const res = await call(w, { cmd: "checkReceipt", nullifier: b.nullifier, vote, path, receiptRoot: root });
+    const res = await call(w, { cmd: "checkReceipt", ...rc, nullifier: b.nullifier, vote, path });
     finishAttack(S, row, !res.found, res.found ? "verify_receipt returned true" : "verify_receipt returned false (not in aggregate)");
     return row;
   } catch (err) {

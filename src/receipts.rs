@@ -8,7 +8,7 @@
 
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
 
-use crate::hash::{DIGEST, Digest, F, receipt_leaf};
+use crate::hash::{DIGEST, Digest, F, compress, receipt_leaf};
 use crate::tree::{DEPTH, MerklePath, MerkleTree, depth_supported, root_from_path};
 
 /// Flat `u32` length of an encoded [`MerklePath`] of `depth` levels: siblings then direction bits.
@@ -38,6 +38,25 @@ impl Receipts {
         }
     }
 
+    /// Receipt tree of a group with `slots` (a power of two, at least 2) slots: the active
+    /// `entries` first, zero leaves after them (inactive slots).
+    pub fn padded(entries: &[(Digest, u32)], slots: usize) -> Self {
+        assert!(entries.len() <= slots, "more entries than slots");
+        let mut leaves: Vec<Digest> = entries
+            .iter()
+            .map(|(nf, vote)| receipt_leaf(nf, *vote))
+            .collect();
+        leaves.resize(slots, [F::ZERO; DIGEST]);
+        Self {
+            entries: entries.to_vec(),
+            tree: MerkleTree::new(&leaves),
+        }
+    }
+
+    pub fn entries(&self) -> &[(Digest, u32)] {
+        &self.entries
+    }
+
     pub fn depth(&self) -> usize {
         self.tree.depth()
     }
@@ -63,6 +82,29 @@ pub fn verify_receipt(
     receipt_root: &Digest,
 ) -> bool {
     root_from_path(&receipt_leaf(nullifier, vote), path) == *receipt_root
+}
+
+/// Receipt commitment published by a (group, merged or chained) aggregate: the group receipt
+/// roots folded in group order, `acc_0 = 0`, `acc_{i+1} = compress(acc_i, group_root_i)`.
+pub fn receipt_commitment(group_roots: &[Digest]) -> Digest {
+    group_roots
+        .iter()
+        .fold([F::ZERO; DIGEST], |acc, root| compress(&acc, root))
+}
+
+/// Voter side, for an election aggregated in groups: is `(nullifier, vote)` in group `group`
+/// (via `path`), and do the published `group_roots` fold to the proven `commitment`?
+pub fn verify_receipt_in(
+    nullifier: &Digest,
+    vote: u32,
+    path: &MerklePath,
+    group: usize,
+    group_roots: &[Digest],
+    commitment: &Digest,
+) -> bool {
+    group < group_roots.len()
+        && verify_receipt(nullifier, vote, path, &group_roots[group])
+        && receipt_commitment(group_roots) == *commitment
 }
 
 pub fn encode_path(path: &MerklePath) -> Vec<u32> {

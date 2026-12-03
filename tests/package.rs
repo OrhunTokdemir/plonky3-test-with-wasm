@@ -35,7 +35,8 @@ fn hostile_packages_are_refused() {
     assert_eq!(check(EID, 2, &root, &sig, &key, &s0, &p0), Err(PackageError::BadRootSignature));
     assert_eq!(check(EID + 1, 2, &signed.root, &sig, &key, &s0, &p0), Err(PackageError::BadRootSignature));
     assert_eq!(check(EID, 3, &signed.root, &sig, &key, &s0, &p0), Err(PackageError::BadRootSignature));
-    assert_eq!(check(EID, 9, &signed.root, &sig, &key, &s0, &p0), Err(PackageError::UnsupportedDepth));
+    let too_deep = voter_stark::tree::MAX_DEPTH as u32 + 1;
+    assert_eq!(check(EID, too_deep, &signed.root, &sig, &key, &s0, &p0), Err(PackageError::UnsupportedDepth));
 
     let mut flipped = sig.clone();
     flipped[100] ^= 1;
