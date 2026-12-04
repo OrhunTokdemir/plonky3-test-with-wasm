@@ -53,11 +53,18 @@ pub fn options_for_budget(budget_gb: f64, turnout: usize, cores: usize) -> (usiz
         .rev()
         .find(|&d| GROUP_RAM_GB[d] <= room)
         .unwrap_or(1);
-    let groups = Plan::new(turnout.max(1), group_depth).map_or(1, |p| p.groups);
-    let parallel = ((room / GROUP_RAM_GB[group_depth]).floor() as usize)
-        .clamp(1, cores.max(1))
-        .min(groups.max(1));
+    let parallel = Plan::new(turnout.max(1), group_depth).map_or(1, |p| parallel_for_budget(budget_gb, &p, cores));
     (group_depth, parallel, MERGE_RAM_GB <= room)
+}
+
+/// Groups of this plan that fit the budget at once (at least 1, at most `cores` and the number of
+/// groups), from the RAM of the plan's actual group size: smaller groups (a forced
+/// `max_group_depth`, or few ballots) let more run at once.
+pub fn parallel_for_budget(budget_gb: f64, plan: &Plan, cores: usize) -> usize {
+    let room = budget_gb - RAM_HEADROOM_GB;
+    ((room / GROUP_RAM_GB[plan.group_depth]).floor() as usize)
+        .clamp(1, cores.max(1))
+        .min(plan.groups.max(1))
 }
 
 /// How ballots are split into groups.
@@ -423,4 +430,23 @@ pub fn verify_groups(
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_at_once_follow_the_actual_group_size() {
+        // 32 ballots forced into groups of 16 (2 groups, 4.7 GB each): both fit 18.5 GB at once.
+        let two = Plan::new(32, 4).unwrap();
+        assert_eq!((two.groups, two.group_depth), (2, 4));
+        assert_eq!(parallel_for_budget(18.5, &two, 8), 2);
+        // Not with only one fitting, nor more than the cores or the groups.
+        assert_eq!(parallel_for_budget(9.0, &two, 8), 1);
+        assert_eq!(parallel_for_budget(64.0, &two, 1), 1);
+        // 128 ballots in groups of 32 (9.4 GB): 2 at once under 24 GB, as before.
+        let (depth, parallel, merge) = options_for_budget(24.0, 128, 8);
+        assert_eq!((depth, parallel, merge), (5, 2, true));
+    }
 }

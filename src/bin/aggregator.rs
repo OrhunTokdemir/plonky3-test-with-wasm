@@ -57,7 +57,7 @@ use voter_stark::aggregate::{
     AggProof, AggregateStatement, AggregateVerifier, deserialize_agg, serialize_agg,
 };
 use voter_stark::ballot::Ballot;
-use voter_stark::election::{self, ElectionAggregate, Event, Options, options_for_budget};
+use voter_stark::election::{self, ElectionAggregate, Event, Options, options_for_budget, parallel_for_budget};
 use voter_stark::hash::{Digest, F};
 use voter_stark::merge;
 use voter_stark::{proof_store, publish};
@@ -353,7 +353,9 @@ fn run() -> Result<Response, String> {
         _ => requested_gb,
     };
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let (auto_depth, auto_parallel, auto_merge) = options_for_budget(budget_gb, ballots.len(), cores);
+    let (auto_depth, _, auto_merge) = options_for_budget(budget_gb, ballots.len(), cores);
+    let max_group_depth = req.max_group_depth.unwrap_or(auto_depth).clamp(1, MAX_GROUP_DEPTH);
+    let plan = election::Plan::new(ballots.len(), max_group_depth).map_err(|e| format!("{e:?}"))?;
     let checkpoint = req
         .checkpoint_dir
         .as_deref()
@@ -361,14 +363,14 @@ fn run() -> Result<Response, String> {
         .transpose()?;
     let merge_wanted = req.merge.unwrap_or(true) && auto_merge;
     let opts = Options {
-        max_group_depth: req.max_group_depth.unwrap_or(auto_depth).clamp(1, MAX_GROUP_DEPTH),
-        parallel: req.parallel.unwrap_or(auto_parallel).max(1),
+        max_group_depth,
+        // As many as fit for the plan's actual group size (a forced smaller group size lets more run at once).
+        parallel: req.parallel.unwrap_or_else(|| parallel_for_budget(budget_gb, &plan, cores)).max(1),
         // Merged below, separately, to measure its memory on its own.
         merge: false,
         checkpoint: checkpoint.as_deref(),
         skip_prechecks: req.skip_prechecks,
     };
-    let plan = election::Plan::new(ballots.len(), opts.max_group_depth).map_err(|e| format!("{e:?}"))?;
     stage(&format!(
         "aggregating {} ballots (tree depth {depth}): {} group(s) of {} slots, {} at once, merge {}, budget {budget_gb} GB",
         ballots.len(),
