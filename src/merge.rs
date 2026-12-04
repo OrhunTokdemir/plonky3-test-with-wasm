@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use p3_circuit::StateTransitionLayout;
 use p3_circuit_prover::CircuitVerifier;
@@ -65,6 +66,21 @@ pub struct Node {
     pub proof: Arc<AggProof>,
     pub statement: AggregateStatement,
     pub shape: usize,
+    /// How long this node's merge took; `None` for groups and for a node carried up unmerged.
+    pub timing: Option<MergeTiming>,
+}
+
+/// Time spent on one merge (ms). `build_ms` is building and committing the merge circuit, which
+/// happens only for the first merge of each pair of child shapes (0 when the circuit was cached).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MergeTiming {
+    pub build_ms: f64,
+    pub prove_ms: f64,
+    pub verify_ms: f64,
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
 }
 
 /// The pairs merged at one level, as `(left index, right index)` into the level below, and
@@ -163,6 +179,7 @@ pub fn merge_all(
             proof: Arc::new(proof),
             statement,
             shape: 0,
+            timing: None,
         })
         .collect::<Vec<_>>()];
     while levels.last().unwrap().len() > 1 {
@@ -174,7 +191,10 @@ pub fn merge_all(
             let (l, r) = (&below[i], &below[j]);
             let statement = AggregateStatement::chain(&[l.statement, r.statement])?;
             let (ls, rs) = (l.statement.to_fields(), r.statement.to_fields());
+            let t_build = Instant::now();
             let (owner, shape) = owners.get(l, r)?;
+            let build_ms = ms_since(t_build);
+            let t_prove = Instant::now();
             let out = owner
                 .prove(
                     TrustedPreparedInput::BatchStark {
@@ -187,19 +207,24 @@ pub fn merge_all(
                     },
                 )
                 .map_err(merge_err)?;
-            let node = Node {
+            let prove_ms = ms_since(t_prove);
+            let mut node = Node {
                 proof: Arc::new(out.0),
                 statement,
                 shape: *shape,
+                timing: None,
             };
+            let t_verify = Instant::now();
             owner
                 .verifier()
                 .verify(&node.proof, &statement.to_fields())
                 .map_err(|e| AggregateError::Verify(format!("merged proof: {e:?}")))?;
+            node.timing = Some(MergeTiming { build_ms, prove_ms, verify_ms: ms_since(t_verify) });
             next.push(node);
         }
         if carry {
-            next.push(below.last().unwrap().clone());
+            // Carried up unmerged: no merge happened at this level.
+            next.push(Node { timing: None, ..below.last().unwrap().clone() });
         }
         owners.release();
         levels.push(next);
@@ -232,6 +257,7 @@ pub fn verify_tree(
             proof: proof.clone(),
             statement: *statement,
             shape: 0,
+            timing: None,
         })
         .collect();
     for (i, n) in below.iter().enumerate() {
@@ -261,6 +287,7 @@ pub fn verify_tree(
                 proof: proof.clone(),
                 statement: *statement,
                 shape,
+                timing: None,
             });
         }
         if carry {

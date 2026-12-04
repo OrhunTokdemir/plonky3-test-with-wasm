@@ -214,11 +214,22 @@ attack is rejected; a FAIL would be a security bug.
   row, and charts).
 - **Reports:** the current session (or a past server job loaded by id) as a self-contained
   **HTML** page (print it to PDF), an **Excel** workbook (Summary, Verdict, Setup, Proving,
-  Ballots, Pipeline, Benchmark, Security tests, Group-size sweep, Aggregation stages,
-  Temperatures, Receipts, Comparison, Log) or **JSON**. Every report names the aggregator build.
-  Optional free-text "device notes" and the server's CPU/RAM go in unless the privacy toggle is
-  off. The browser keeps the last 20 runs; select several, or import older `.json`/`.html`
-  reports, to compare them side by side.
+  Ballots, Pipeline, Benchmark, Security tests, Group-size sweep, Distributions, Groups and
+  merges, Aggregation stages, Temperatures, Receipts, Comparison, Log) or **JSON**. Every report
+  names the aggregator build. Optional free-text "device notes" and the server's CPU/RAM go in
+  unless the privacy toggle is off. The browser keeps the last 20 runs; select several, or import
+  older `.json`/`.html` reports, to compare them side by side.
+  - **Timing metrics:** for ballot proving, group proofs and merges: avg, median, p90, p99, max,
+    min and spread, a histogram, the sum of prove times and how busy the workers (or the groups
+    proven at once) were, what one worker alone would need (from a 1-worker benchmark in the same
+    report), the warm-up of each worker, the change from
+    the first to the last 10 % of the run, per-level merge times with the merge-circuit builds,
+    and where the job's time went (one bar: build, prove groups, merge, derive key, verify,
+    save).
+  - **Long reports stay readable:** every section folds (contents line, Fold all / Open all);
+    a list over 20 rows shows telling examples (failures, slowest, fastest) and folds the rest
+    behind "Show all N rows"; printed, the examples stay and the full list is left to the HTML
+    and Excel files.
 
 A collapsed console at the bottom has two tabs: **Technical log** (everything, including the
 aggregator's own output; it opens by itself on errors) and **Temperature** (below).
@@ -488,7 +499,7 @@ reaches the browser build.
 ### Releases
 
 1. `cargo xtask bump 0.2.0`. This sets the version in `Cargo.toml`, `xtask/Cargo.toml`,
-   `web/package.json` and the lock files.
+   `wasm/Cargo.toml`, `web/package.json` and their lock files.
 2. Commit, then push the commit and the tag:
 
    ```bash

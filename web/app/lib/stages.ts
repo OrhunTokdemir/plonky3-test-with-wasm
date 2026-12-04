@@ -274,7 +274,10 @@ export async function proveAll(S: Session, workers: number, pattern: string) {
   log(S, "ballots", `proving ${todo.length} ballot(s) on ${n} worker(s)`);
   b.workers = n;
   b.proving = [];
-  const t0 = performance.now();
+  // A second pass (after a stop or refused voters) continues the clock, so the wall time and the
+  // finish times cover every ballot, not only the last pass.
+  const base = Object.keys(b.rows).length && b.wallMs ? b.wallMs : 0;
+  const t0 = performance.now() - base;
   b.startedAt = t0;
   let next = 0;
   await Promise.all(
@@ -297,7 +300,7 @@ export async function proveAll(S: Session, workers: number, pattern: string) {
         const v = await step(`verify voter ${voter}`, () => call(coord, { cmd: "submit", nullifier: p.nullifier, vote, proof: p.proof }));
         b.proving = b.proving.filter((x) => x !== voter);
         const kib = p.proof.length / 1024;
-        b.rows[voter] = { voter, vote, worker: wi, proveMs: p.ms, verifyMs: v.ms, kib, result: v.result, rootCheck: "Ok(())" };
+        b.rows[voter] = { voter, vote, worker: wi, proveMs: p.ms, verifyMs: v.ms, kib, result: v.result, rootCheck: "Ok(())", doneMs: performance.now() - t0 };
         if (ok(v.result)) S.data[voter] = { nullifier: p.nullifier, proof: p.proof, vote };
         b.wallMs = performance.now() - t0;
         log(S, "ballots", `voter ${voter}: registrar's signed root checked ✓, vote ${vote}, proved in ${fmtMs(p.ms)} (worker ${wi}), ${kib.toFixed(1)} KiB, verified in ${fmtMs(v.ms)} → ${v.result}`, ok(v.result) ? "info" : "error");
@@ -306,7 +309,8 @@ export async function proveAll(S: Session, workers: number, pattern: string) {
   );
   b.wallMs = performance.now() - t0;
   b.tally = (await step("read tally", () => call(coord, { cmd: "tally" }))).tally;
-  log(S, "ballots", `done: ${todo.length} ballot(s) in ${fmtMs(b.wallMs)} (${((todo.length / b.wallMs) * 1000).toFixed(2)} proofs/s); tally ${b.tally.map((x, c) => `c${c}=${x}`).join(" ")}`);
+  const passMs = b.wallMs - base;
+  log(S, "ballots", `done: ${todo.length} ballot(s) in ${fmtMs(passMs)} (${((todo.length / passMs) * 1000).toFixed(2)} proofs/s)${base ? `, ${fmtMs(b.wallMs)} for all passes` : ""}; tally ${b.tally.map((x, c) => `c${c}=${x}`).join(" ")}`);
 }
 
 /** Ballots proven per benchmark run (deep trees have far more voters than that). */

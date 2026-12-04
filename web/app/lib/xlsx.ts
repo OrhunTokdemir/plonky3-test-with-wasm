@@ -2,7 +2,8 @@
 // Supports several sheets of strings and numbers, a bold header row, column widths and frozen
 // header panes; that is all a test report needs.
 
-import { buildText, compareRows, cpuProtectionText, type Report } from "./report";
+import type { Bin } from "./distribution";
+import { aggMetricsOf, aggSummary, buildText, compareRows, cpuProtectionText, phaseMetrics, provingSummary, type Report } from "./report";
 
 export type Cell = string | number | boolean | null | undefined;
 export type Sheet = { name: string; rows: Cell[][]; widths?: number[]; header?: boolean };
@@ -177,6 +178,7 @@ export function buildXlsx(sheets: Sheet[]): Uint8Array {
 
 export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
   const a = r.aggregation;
+  const ballotsPhase = r.phases.find((p) => p.name === "Ballots" || p.name === "Parallel") ?? r.phases[r.phases.length - 1];
   const summary: Cell[][] = [
     ["Field", "Value"],
     ["Outcome", r.outcome],
@@ -187,6 +189,8 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
     ["Voters", r.settings.voters],
     ["Ballots cast", r.settings.turnout ?? r.settings.voters],
     ["Browser workers", r.settings.workers],
+    ["Ballot proving", ballotsPhase ? provingSummary(phaseMetrics(ballotsPhase), ballotsPhase) : undefined],
+    ["Aggregation", a ? aggSummary(a, aggMetricsOf(a)) : undefined],
     ["Attacks rejected", r.attacks?.length ? `${r.attacks.filter((x) => x.rejected).length}/${r.attacks.length}` : undefined],
     ["Aggregate verify", a?.verify],
     ["Aggregate (ms)", a?.aggregateMs],
@@ -221,19 +225,24 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
     ...r.errors.map((e, i): Cell[] => [`Error ${i + 1}`, e]),
   ];
   const phases: Cell[][] = [
-    ["Phase", "Workers", "Ballots", "Wall ms", "Proofs/s", "Prove avg ms", "Prove min ms", "Prove max ms", "Verify avg ms", "Avg proof KiB", "Setup ms", "Tally"],
-    ...r.phases.map((p): Cell[] => [
-      p.name, p.workers, p.ballots.length, p.wallMs, p.proofsPerSec, p.prove?.avg, p.prove?.min, p.prove?.max, p.verify?.avg, p.avgProofKiB, p.setupMs, p.tally.join(" / "),
-    ]),
+    ["Phase", "Workers", "Ballots", "Wall ms", "Proofs/s", "Prove avg ms", "Prove min ms", "Prove max ms", "Verify avg ms", "Avg proof KiB", "Setup ms", "Tally",
+      "Prove median ms", "Prove p90 ms", "Prove p99 ms", "Prove sd ms", "Sum of prove times ms", "Proofs in flight (avg)", "Workers busy", "Warm-up first ms", "Warm-up rest ms", "First 10 % avg ms", "Last 10 % avg ms", "Verify median ms", "Verify p99 ms"],
+    ...r.phases.map((p): Cell[] => {
+      const m = phaseMetrics(p);
+      return [
+        p.name, p.workers, p.ballots.length, p.wallMs, p.proofsPerSec, p.prove?.avg, p.prove?.min, p.prove?.max, p.verify?.avg, p.avgProofKiB, p.setupMs, p.tally.join(" / "),
+        m.prove?.median, m.prove?.p90, m.prove?.p99, m.prove?.sd, m.workMs, m.inFlight, m.busy, m.warmup?.firstAvgMs, m.warmup?.restAvgMs, m.trend?.first, m.trend?.last, m.verify?.median, m.verify?.p99,
+      ];
+    }),
   ];
   const ballots: Cell[][] = [
-    ["Phase", "Voter", "Worker", "Vote", "Prove ms", "Verify ms", "Proof KiB", "Result"],
-    ...r.phases.flatMap((p) => p.ballots.map((b): Cell[] => [p.name, b.voter, b.worker, b.vote, b.proveMs, b.verifyMs, b.kib, b.result])),
+    ["Phase", "Voter", "Worker", "Vote", "Prove ms", "Verify ms", "Proof KiB", "Result", "Finished at ms"],
+    ...r.phases.flatMap((p) => p.ballots.map((b): Cell[] => [p.name, b.voter, b.worker, b.vote, b.proveMs, b.verifyMs, b.kib, b.result, b.doneMs])),
   ];
   const sheets: Sheet[] = [
     { name: "Summary", rows: summary, widths: [28, 80] },
     { name: "Proving", rows: phases, widths: [34, 9, 9, 10, 10, 13, 13, 13, 13, 13, 10, 14] },
-    { name: "Ballots", rows: ballots, widths: [12, 8, 8, 6, 11, 11, 11, 40] },
+    { name: "Ballots", rows: ballots, widths: [12, 8, 8, 6, 11, 11, 11, 40, 14] },
     { name: "Pipeline", rows: [["Step", "Status", "Duration ms", "Error"], ...r.steps.map((s): Cell[] => [s.step, s.status, s.durationMs, s.error])], widths: [24, 10, 13, 80] },
   ];
   if (r.setup) {
@@ -267,6 +276,37 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
   const oldAttacks = r.phases.flatMap((p) => (p.attacks ?? []).map((x): Cell[] => [p.name, x.attack, "", "", x.result]));
   if (r.attacks?.length || oldAttacks.length) {
     sheets.push({ name: "Attacks", rows: [["Stage", "Attack", "Expected", "Verdict", "Actual result"], ...(r.attacks ?? []).map((x): Cell[] => [x.stage, x.attack, x.expected, x.rejected == null ? "not finished" : x.rejected ? "rejected" : "ACCEPTED (vulnerability)", x.result]), ...oldAttacks], widths: [11, 46, 34, 22, 90] });
+  }
+  // Histogram bins and per-worker / per-level rows, one block per measurement.
+  const dists: Cell[][] = [];
+  const block = (title: string, b: Bin[]) => {
+    if (!b.length) return;
+    dists.push([title], ["From ms", "To ms", "Count"], ...b.map((x): Cell[] => [x.from, x.to, x.count]), []);
+  };
+  for (const p of r.phases) {
+    const m = phaseMetrics(p);
+    block(`${p.name}: prove time`, m.bins);
+    if (m.perWorker.length > 1) dists.push([`${p.name}: per worker`], ["Worker", "Ballots", "Avg prove ms"], ...m.perWorker.map((w): Cell[] => [w.worker, w.ballots, w.avgMs]), []);
+    if (m.trend) dists.push([`${p.name}: prove time over the run`], ["Finished at ms", "Avg prove ms"], ...m.trend.points.map((x): Cell[] => [x.at, x.avg]), []);
+  }
+  const am = a ? aggMetricsOf(a) : null;
+  if (am) {
+    block("Group prove time", am.groupBins);
+    block("Merge prove time", am.mergeBins);
+    if (am.levels.length) dists.push(["Merge levels"], ["Level", "Merges", "Carried up", "Prove sum ms", "Avg ms", "Max ms", "Circuit build ms", "Avg proof bytes"], ...am.levels.map((l): Cell[] => [l.level, l.merges, l.carried, l.sumMs, l.avgMs, l.maxMs, l.buildMs, Math.round(l.proofBytes)]), []);
+    if (am.parts.length) dists.push(["Where the job's time went"], ["Part", "ms"], ...am.parts.map((x): Cell[] => [x.part, x.ms]), []);
+  }
+  if (dists.length) sheets.push({ name: "Distributions", rows: dists, widths: [28, 12, 12, 14, 12, 12, 16, 16] });
+  if (a?.groupRows?.length || a?.mergeRows?.length) {
+    sheets.push({
+      name: "Groups and merges",
+      rows: [
+        ["Kind", "Level", "Index", "Ballots", "Prove ms", "Verify ms", "Circuit build ms", "Proof bytes", "Note"],
+        ...(a.groupRows ?? []).map((g): Cell[] => ["group", 0, g.index, g.ballots, g.resumed ? undefined : g.proveMs, undefined, undefined, g.proofBytes, g.resumed ? "taken from checkpoint" : ""]),
+        ...(a.mergeRows ?? []).map((m): Cell[] => ["merge", m.level, m.index, undefined, m.proveMs, m.verifyMs, m.buildMs, m.proofBytes, m.carried ? "carried up unmerged" : ""]),
+      ],
+      widths: [8, 7, 7, 9, 11, 11, 16, 12, 24],
+    });
   }
   if (a?.stages.length) {
     sheets.push({ name: "Aggregation stages", rows: [["Stage", "Start s", "Duration s"], ...a.stages.map((s): Cell[] => [s.stage, s.startS, s.durationS])], widths: [44, 10, 12] });

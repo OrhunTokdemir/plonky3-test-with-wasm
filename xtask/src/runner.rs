@@ -218,7 +218,8 @@ pub fn bump(v: &Values) -> Result<Outcome, String> {
     let r = root();
     let version = &v["version"];
     let old_web = web_version(&r)?;
-    for f in ["Cargo.toml", "xtask/Cargo.toml"] {
+    // wasm/ is its own workspace (own lock file), so it is bumped and refreshed separately.
+    for f in ["Cargo.toml", "xtask/Cargo.toml", "wasm/Cargo.toml"] {
         let p = r.join(f);
         write(&p, &set_toml_version(&read(&p)?, version).map_err(|e| format!("{f}: {e}"))?)?;
         println!("{f}: version = \"{version}\"");
@@ -234,6 +235,8 @@ pub fn bump(v: &Values) -> Result<Outcome, String> {
     }
     status(&r, "cargo", &["update", "--workspace", "--offline"])?;
     status(&r.join("xtask"), "cargo", &["update", "--workspace", "--offline"])?;
+    // The wasm lock file records both its own version and the path dependency voter_stark's.
+    status(&r.join("wasm"), "cargo", &["update", "-p", "voter_stark_wasm", "-p", "voter_stark", "--offline"])?;
     println!("\nnext: commit, then `git tag v{version}` and `git push origin <branch> v{version}`");
     Ok(Outcome::Done)
 }
@@ -241,11 +244,13 @@ pub fn bump(v: &Values) -> Result<Outcome, String> {
 pub fn release_check(v: &Values) -> Result<Outcome, String> {
     let r = root();
     let tag = &v["tag"];
-    let (cargo, web) = (cargo_version(&r)?, web_version(&r)?);
-    if *tag != format!("v{cargo}") || cargo != web {
-        return Err(format!("tag {tag} vs Cargo.toml {cargo} and web/package.json {web}: run `cargo xtask bump <version>` and tag v<version>"));
+    let (cargo, web, wasm) = (cargo_version(&r)?, web_version(&r)?, cargo_version(&r.join("wasm"))?);
+    if *tag != format!("v{cargo}") || cargo != web || cargo != wasm {
+        return Err(format!(
+            "tag {tag} vs Cargo.toml {cargo}, wasm/Cargo.toml {wasm} and web/package.json {web}: run `cargo xtask bump <version>` and tag v<version>"
+        ));
     }
-    println!("ok: {tag} = v{cargo} (Cargo.toml and web/package.json)");
+    println!("ok: {tag} = v{cargo} (Cargo.toml, wasm/Cargo.toml and web/package.json)");
     Ok(Outcome::Done)
 }
 

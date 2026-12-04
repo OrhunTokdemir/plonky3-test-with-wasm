@@ -168,6 +168,15 @@ struct MergeNodeOut {
     statement: Vec<u32>,
     proof_file: String,
     proof_bytes: usize,
+    /// Carried up unmerged (odd last node): no merge at this level, no times.
+    carried: bool,
+    /// Building the merge circuit (only the first merge per pair of child shapes; 0 when cached).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prove_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verify_ms: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -546,10 +555,20 @@ fn run() -> Result<Response, String> {
             levels: saved
                 .merges
                 .into_iter()
-                .map(|level| {
+                .zip(agg.merged.iter().flat_map(|t| t.levels.iter().skip(1)))
+                .map(|(level, nodes)| {
                     level
                         .into_iter()
-                        .map(|(proof_file, proof_bytes, statement)| MergeNodeOut { statement, proof_file, proof_bytes })
+                        .zip(nodes)
+                        .map(|((proof_file, proof_bytes, statement), node)| MergeNodeOut {
+                            statement,
+                            proof_file,
+                            proof_bytes,
+                            carried: node.timing.is_none(),
+                            build_ms: node.timing.map(|t| t.build_ms),
+                            prove_ms: node.timing.map(|t| t.prove_ms),
+                            verify_ms: node.timing.map(|t| t.verify_ms),
+                        })
                         .collect()
                 })
                 .collect(),

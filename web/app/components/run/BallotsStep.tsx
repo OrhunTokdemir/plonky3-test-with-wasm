@@ -2,6 +2,7 @@
 
 import { refusalText } from "../../lib/stages";
 import { fmtEstimate, proveSeconds } from "../../lib/estimates";
+import { provingMetrics } from "../../lib/distribution";
 import { fmtMs, stats } from "../../lib/format";
 import type { AppState } from "../../lib/types";
 import { Explainer, Status } from "../Explainer";
@@ -32,6 +33,7 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
   const prove = stats(rows.map((r) => r.proveMs));
   const verify = stats(rows.map((r) => r.verifyMs));
   const kib = stats(rows.map((r) => r.kib));
+  const metrics = provingMetrics(rows, b.wallMs ?? 0, b.workers);
   return (
     <>
       <Explainer
@@ -77,6 +79,13 @@ export function BallotsStep({ st, workers, setWorkers, maxWorkers, pattern, setP
           <p className="summary-line">
             <b>{accepted} of {n}</b> ballots accepted{n < e.voters && <> ({e.voters.toLocaleString("en")} registered)</>}
             {b.wallMs != null && rows.length > 0 && <> in {fmtMs(b.wallMs)} ({((rows.length / b.wallMs) * 1000).toFixed(2)} proofs per second on {b.workers} worker{b.workers === 1 ? "" : "s"})</>}.
+            {metrics.prove && metrics.accepted > 1 && (
+              <>
+                {" "}Prove time median {fmtMs(metrics.prove.median)}, p99 {fmtMs(metrics.prove.p99)}
+                {metrics.busy != null && b.workers > 1 && <>; workers busy {(metrics.busy * 100).toFixed(0)} % of the time</>}
+                {metrics.trend && Math.abs(metrics.trend.change) >= 0.1 && <>; the last 10 % took {metrics.trend.change > 0 ? "+" : ""}{(metrics.trend.change * 100).toFixed(0)} % compared with the first 10 %</>}.
+              </>
+            )}
             {b.tally.length > 0 && <> Tally so far: {b.tally.map((n, c) => `candidate ${c}: ${n}`).join(", ")}.</>}
           </p>
           {rows.length > 0 && (

@@ -411,7 +411,7 @@ static TASKS: &[Task] = &[
         id: "bump",
         tab: "Release",
         title: "Set the version everywhere",
-        what: "Writes the version into Cargo.toml, web/package.json and xtask/Cargo.toml and refreshes the lock files (offline). Commit the change, then tag it as v<version>.",
+        what: "Writes the version into Cargo.toml, xtask/Cargo.toml, wasm/Cargo.toml and web/package.json and refreshes the lock files (offline). Commit the change, then tag it as v<version>.",
         estimate: "~5 s",
         long_running: false,
         args: &[Arg { name: "version", kind: ArgKind::Version, optional: false, default: None, flag: None, help: "e.g. 0.2.0 or 0.2.0-rc.1" }],

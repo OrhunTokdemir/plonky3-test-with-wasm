@@ -70,6 +70,8 @@ export type ElectionState = {
 
 export type BallotRow = {
   voter: number; vote: number; worker: number; proveMs: number; verifyMs: number; kib: number; result: string;
+  /** When this ballot was accepted, ms after proving started (finish order; newer runs only). */
+  doneMs?: number;
   /** The voter device's check of the election package before proving: "Ok(())" or the refusal. */
   rootCheck?: string;
 };
@@ -106,7 +108,8 @@ export type BenchRow = {
 /** Peak RAM of each aggregation stage, KiB (Linux only). */
 export type AggRam = { proveKb?: number; mergeKb?: number; deriveKb?: number; verifyKb?: number; mergeVerifyKb?: number };
 export type AggGroup = { statement: number[]; ballots: number; proofFile: string; proofBytes: number; proveMs: number; resumed: boolean };
-export type AggMergeNode = { statement: number[]; proofFile: string; proofBytes: number };
+/** One node of the merge tree; the times are absent in results of older aggregators. */
+export type AggMergeNode = { statement: number[]; proofFile: string; proofBytes: number; carried?: boolean; buildMs?: number; proveMs?: number; verifyMs?: number };
 
 /** Native aggregator output (src/bin/aggregator.rs). */
 export type AggResult = {

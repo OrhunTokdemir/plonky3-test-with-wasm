@@ -2,7 +2,7 @@
 
 import { useRef, useState } from "react";
 import { fmtMs } from "../lib/format";
-import { compareRows, parseReportFile, type Report } from "../lib/report";
+import { compareRows, parseReportFile, phaseMetrics, type Report } from "../lib/report";
 import { Section } from "./ui";
 
 export function HistoryCard({ history, imported, selected, setSelected, onImport, onRemove, onClear, onLoadJob, busy }: {
@@ -65,7 +65,7 @@ export function HistoryCard({ history, imported, selected, setSelected, onImport
         <div className="table-scroll">
           <table className="grid">
             <thead>
-              <tr><th /><th>date</th><th>source</th><th>depth</th><th>voters</th><th>proving wall</th><th>attacks</th><th>aggregate</th><th>peak RAM</th><th>outcome</th><th /></tr>
+              <tr><th /><th>date</th><th>source</th><th>depth</th><th>voters</th><th>proving wall</th><th>median prove</th><th>attacks</th><th>aggregate</th><th>peak RAM</th><th>outcome</th><th /></tr>
             </thead>
             <tbody>
               {all.map((r) => {
@@ -78,6 +78,7 @@ export function HistoryCard({ history, imported, selected, setSelected, onImport
                     <td>{r.settings.depth}</td>
                     <td>{r.settings.voters}</td>
                     <td>{fmtMs(par?.wallMs)}</td>
+                    <td>{par ? fmtMs(phaseMetrics(par).prove?.median) : "–"}</td>
                     <td>{r.attacks?.length ? `${r.attacks.filter((a) => a.rejected).length}/${r.attacks.length} rejected` : "–"}</td>
                     <td>{fmtMs(r.aggregation?.aggregateMs)}</td>
                     <td>{r.aggregation?.peakRssKb ? `${(r.aggregation.peakRssKb / 1024 / 1024).toFixed(2)} GiB` : "–"}</td>

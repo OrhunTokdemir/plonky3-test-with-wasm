@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { aggPlan, fmtEstimate, planText } from "../../lib/estimates";
 import { clock, fmtBytes, fmtMs, hexDigest } from "../../lib/format";
 import { cpuProtectionText } from "../../lib/report";
-import { NUM_CANDIDATES, statementParts, type AppState, type JobState } from "../../lib/types";
+import { NUM_CANDIDATES, statementParts, type AggMergeNode, type AppState, type JobState } from "../../lib/types";
 import { Explainer, Status } from "../Explainer";
 import { Term } from "../Term";
 import { CopyButton, KV, Spinner, useTicker } from "../ui";
@@ -193,6 +193,8 @@ export function AggregateStep({ st, agg, cores, onAggregate, onResume, onRestart
                       <th className="num">level</th>
                       <th className="num">proofs</th>
                       <th className="num">ballots per proof</th>
+                      <th className="num">merge time (sum · max)</th>
+                      <th className="num">circuit build</th>
                       <th className="num">total size</th>
                     </tr>
                   </thead>
@@ -202,6 +204,8 @@ export function AggregateStep({ st, agg, cores, onAggregate, onResume, onRestart
                         <td className="num">{i + 1}</td>
                         <td className="num">{l.length}</td>
                         <td className="num">{l.map((n) => statementParts(n.statement).count).join(", ")}</td>
+                        <td className="num">{mergeTimes(l)}</td>
+                        <td className="num">{l.some((n) => n.buildMs != null) ? fmtMs(l.reduce((s, n) => s + (n.buildMs ?? 0), 0)) : "–"}</td>
                         <td className="num">{fmtBytes(l.reduce((s, n) => s + n.proofBytes, 0))}</td>
                       </tr>
                     ))}
@@ -221,4 +225,11 @@ const kb = (x?: number) => (x ? fmtBytes(x * 1024) : "–");
 /** "AVX-512 (vectorized field arithmetic)", … */
 export function simdText(simd: string): string {
   return simd === "avx512" ? "AVX-512 (vectorized field arithmetic)" : simd === "avx2" ? "AVX2 (vectorized field arithmetic)" : "generic x86-64 (no vector code)";
+}
+
+/** "23.1 s · 12.0 s" for one merge level (sum and slowest), "–" from older aggregators. */
+function mergeTimes(level: AggMergeNode[]): string {
+  const t = level.filter((n) => !n.carried && n.proveMs != null).map((n) => n.proveMs!);
+  if (!t.length) return level.every((n) => n.carried) ? "carried up" : "–";
+  return `${fmtMs(t.reduce((a, b) => a + b, 0))} · ${fmtMs(Math.max(...t))}${level.some((n) => n.carried) ? " (+1 carried)" : ""}`;
 }

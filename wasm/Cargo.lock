@@ -910,7 +910,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "voter_stark"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "ml-dsa",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "voter_stark_wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",

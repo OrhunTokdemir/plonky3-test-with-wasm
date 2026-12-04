@@ -448,7 +448,7 @@ Always build and test with `--release`; recursion is unusably slow in debug.
     `BUILD_FACTOR`), so every estimate is for that build.
   - `result` is the aggregator's output: `{ ok, depth, turnout, groupDepth, parallel, merge, budgetGb,
     aggregateMs, buildMs, deriveMs, verifyMs, peakRssKb?, ram, verify, groups[{ statement, ballots,
-    proofFile, proofBytes, proveMs, resumed }], merged?{ levels, mergeMs, deriveVerifyMs, verify }, build{ simd },
+    proofFile, proofBytes, proveMs, resumed }], merged?{ levels[][{ statement, proofFile, proofBytes, carried, buildMs?, proveMs?, verifyMs? }], mergeMs, deriveVerifyMs, verify }, build{ simd },
     proofBytes, proofFile, proofDir, ballotDir, ballotFiles[n], statement[45], receipts[n][9·g],
     receiptGroups[n], groupRoots[groups][8], attacks? }` with `n` = ballots in request order and
     `g` = group depth. Read the statement with `statementParts` (`lib/types.ts`).
@@ -465,6 +465,17 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   benchmark (rows per tree depth) and group-size sweep (`sweep`), a glossary appendix and the
   merged log. At most 1,024 leaves are kept in a report. The schema stays
   `voter-stark-report/v1` (new fields are optional, so older reports still import).
+  - Timing metrics come from `web/app/lib/distribution.ts` (pure: `dist` with nearest-rank
+    percentiles, `bins`, `trend`, `provingMetrics`, `aggMetrics`, `stageParts`). Reports store
+    them for JSON readers (`phases[].metrics`, `aggregation.metrics`), but displays always
+    recompute from the rows (`phaseMetrics`, `aggMetricsOf`), so older reports get them too.
+    A sum of prove times under parallel load is CPU time, not a 1-worker time: never present it
+    as a speed-up (only a 1-worker benchmark gives that, `oneDevice`). Ballot rows carry
+    `doneMs` (finish order; the proving clock continues across passes), the aggregation
+    `groupRows`/`mergeRows`.
+  - HTML layout rules: every section is `section()` (a `<details open>`); any list that can pass
+    20 rows goes through `longTable()` (telling examples + "Show all N rows"; print shows the
+    examples only); per-item bar charts only up to 32 items, histograms (`histogramHtml`) above.
 - Time and memory estimates come from `web/app/lib/estimates.ts`; re-measure and update them
   when the circuits or FRI parameters change.
   Results go to `proofs/results/<…>/` (layout in `src/publish.rs` and README "Where results are
