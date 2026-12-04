@@ -56,6 +56,7 @@ struct ElectionFile {
 }
 
 fn main() -> ExitCode {
+    voter_stark::cpu::cpu_guard();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut dir = None;
     let mut official_key = None;
@@ -97,8 +98,8 @@ fn run(dir: &Path, official_key: Option<&str>) -> Result<bool, String> {
         return Err("unsupported tree depth, group depth or group count".into());
     }
     let root = digest(&e.root).ok_or("non-canonical root")?;
-    println!("election {} · tree depth {} · {} group(s) of {} slots{}", e.election_id, depth, e.groups, 1 << e.group_depth,
-        e.merged.map_or(String::new(), |l| format!(" · merged in {l} level(s)")));
+    println!("election {} · tree depth {} · {} group(s) of {} slots{} · this verifier's build: {}", e.election_id, depth, e.groups, 1 << e.group_depth,
+        e.merged.map_or(String::new(), |l| format!(" · merged in {l} level(s)")), voter_stark::cpu::simd_level());
 
     // 1. Registrar signature (and, if given, the official key).
     let key_bytes = e.registrar_key.as_deref().ok_or("election.json has no registrar key")?;

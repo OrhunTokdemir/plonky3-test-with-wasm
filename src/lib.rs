@@ -15,6 +15,7 @@
 pub mod aggregate;
 pub mod air;
 pub mod ballot;
+pub mod cpu;
 #[cfg(feature = "aggregation")]
 pub mod election;
 pub mod hash;

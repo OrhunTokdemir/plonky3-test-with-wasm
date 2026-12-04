@@ -76,6 +76,9 @@ fn program(prog: &str) -> String {
 fn command(c: &Cmd) -> Command {
     let mut cmd = Command::new(program(c.prog));
     cmd.args(&c.args).current_dir(root().join(c.dir));
+    for (k, v) in &c.env {
+        cmd.env(k, v);
+    }
     if c.agent_env_off {
         // Next's CLI stops `next dev` with an upgrade advisory when it sees these.
         for k in ["AI_AGENT", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"] {

@@ -66,6 +66,8 @@ pub struct Cmd {
     pub agent_env_off: bool,
     /// If the program is not installed: skip the step with this message instead of failing.
     pub skip_if_missing: Option<&'static str>,
+    /// Extra environment variables (e.g. RUSTFLAGS of a `--cpu` build); shown before the command.
+    pub env: Vec<(&'static str, String)>,
 }
 
 pub enum Step {
@@ -99,7 +101,8 @@ impl Cmd {
             .iter()
             .map(|a| if a.contains(' ') || a.is_empty() { format!("\"{a}\"") } else { a.clone() })
             .collect();
-        let mut s = format!("{} {}", self.prog, args.join(" ")).trim_end().to_string();
+        let env: String = self.env.iter().map(|(k, v)| if v.contains(' ') { format!("{k}='{v}' ") } else { format!("{k}={v} ") }).collect();
+        let mut s = format!("{env}{} {}", self.prog, args.join(" ")).trim_end().to_string();
         if self.dir != "." {
             s.push_str(&format!("   (in {}/)", self.dir));
         }
@@ -108,7 +111,31 @@ impl Cmd {
 }
 
 fn cmd(dir: &'static str, prog: &'static str, args: &[&str]) -> Cmd {
-    Cmd { prog, args: args.iter().map(|s| s.to_string()).collect(), dir, agent_env_off: false, skip_if_missing: None }
+    Cmd { prog, args: args.iter().map(|s| s.to_string()).collect(), dir, agent_env_off: false, skip_if_missing: None, env: Vec::new() }
+}
+
+/// `--cpu avx2|avx512|native|generic`: which CPU the native programs are built for (xtask/src/cpu.rs).
+const CPU_ARG: Arg = Arg {
+    name: "cpu",
+    kind: ArgKind::Choice(crate::cpu::CHOICES),
+    optional: true,
+    default: Some("avx2"),
+    flag: Some("cpu"),
+    help: "avx2 (default, any CPU since ~2013), avx512 (faster on CPUs with AVX-512), native (this machine only), generic (old CPUs)",
+};
+
+/// `cargo build --release` of the three native programs for the chosen CPU (own target folder).
+fn build_native(v: &Values) -> Step {
+    let t = crate::cpu::of(v);
+    let mut args = vec!["build", "--release", "--bin", "aggregator", "--bin", "verify-election", "--bin", "voter_stark"];
+    if let Some(dir) = t.target_dir {
+        args.extend(["--target-dir", dir]);
+    }
+    let mut c = cmd(".", "cargo", &args);
+    if let Some(flags) = t.rustflags {
+        c.env.push(("RUSTFLAGS", flags.to_string()));
+    }
+    Step::Run(c)
 }
 
 fn run(dir: &'static str, prog: &'static str, args: &[&str]) -> Step {
@@ -169,11 +196,11 @@ static TASKS: &[Task] = &[
         id: "build native",
         tab: "Build",
         title: "Build the native programs (release)",
-        what: "Builds target/release/aggregator (the web app's background aggregation job), verify-election (independent check of a saved result) and voter_stark (the CLI demo). Always --release: recursion is unusably slow in debug builds.",
-        estimate: "~1–4 min",
+        what: "Builds target/release/aggregator (the web app's background aggregation job), verify-election (independent check of a saved result) and voter_stark (the CLI demo). Always --release: recursion is unusably slow in debug builds. The default build uses AVX2 (x86-64-v3, .cargo/config.toml); --cpu avx512 / native / generic build into target/avx512, target/native or target/generic instead and never touch target/release.",
+        estimate: "~1–4 min (a new --cpu: ~5 min the first time)",
         long_running: false,
-        args: NONE,
-        steps: |_| vec![run(".", "cargo", &["build", "--release", "--bin", "aggregator", "--bin", "verify-election", "--bin", "voter_stark"])],
+        args: &[CPU_ARG],
+        steps: |v| vec![build_native(v)],
     },
     Task {
         id: "build web",
@@ -363,13 +390,19 @@ static TASKS: &[Task] = &[
         id: "dev",
         tab: "CLI",
         title: "Start the web app (next dev, http://127.0.0.1:3000)",
-        what: "Starts the Next.js dev server on 127.0.0.1 only (its API starts heavy native jobs, so it is not opened to the network). Build the wasm package and the native programs first (build wasm, build native). Runs until stopped.",
+        what: "Starts the Next.js dev server on 127.0.0.1 only (its API starts heavy native jobs, so it is not opened to the network). Build the wasm package and the native programs first (build wasm, build native). With --cpu avx512 / native / generic the server runs that build's aggregator (AGGREGATOR_BIN; build it first with build native --cpu …). Runs until stopped.",
         estimate: "until stopped",
         long_running: true,
-        args: NONE,
-        steps: |_| {
+        args: &[CPU_ARG],
+        steps: |v| {
             let mut s = npm_install();
-            s.push(npm(&["run", "dev", "--", "--hostname", "127.0.0.1"]));
+            let Step::Run(mut c) = npm(&["run", "dev", "--", "--hostname", "127.0.0.1"]) else { unreachable!() };
+            let t = crate::cpu::of(v);
+            if t.target_dir.is_some() {
+                let exe = if cfg!(windows) { "aggregator.exe" } else { "aggregator" };
+                c.env.push(("AGGREGATOR_BIN", t.bin_dir().join(exe).to_string_lossy().into_owned()));
+            }
+            s.push(Step::Run(c));
             s
         },
     },
@@ -434,10 +467,10 @@ static TASKS: &[Task] = &[
         id: "dist",
         tab: "Release",
         title: "Build the release package for this OS",
-        what: "Builds the wasm package, the native programs and the web app (Next standalone server), fetches the pinned Node.js (.nvmrc, SHA-256 checked against xtask/node-sha256.txt), then assembles dist/voter-stark-<version>-<os>-x64/ (start script, README.txt, bin/, node/, web/) and archives it (.tar.gz on Linux, .zip on Windows) with a .sha256 file. The release workflow runs this on Linux and Windows. Stop a running dev server first.",
+        what: "Builds the wasm package, the native programs and the web app (Next standalone server), fetches the pinned Node.js (.nvmrc, SHA-256 checked against xtask/node-sha256.txt), then assembles dist/voter-stark-<version>-<os>-x64[-avx512|-native|-compat]/ (start script, README.txt, cpu.txt, bin/, node/, web/) and archives it (.tar.gz on Linux, .zip on Windows) with a .sha256 file. --cpu picks the CPU the programs are built for (default avx2; the start script refuses to run on a CPU without the needed instructions). The release workflow runs this on Linux and Windows, plus --cpu avx512 on Linux. Stop a running dev server first.",
         estimate: "~3–6 min",
         long_running: false,
-        args: NONE,
+        args: &[CPU_ARG],
         steps: |v| {
             let mut s: Vec<Step> = ["build wasm", "build native", "build web"].iter().flat_map(|id| steps_of(id, v)).collect();
             // A package must not ship a dependency with a licence outside the allow-list.
@@ -459,7 +492,8 @@ static TASKS: &[Task] = &[
             s.push(Step::Builtin {
                 label: "assemble and archive the package",
                 shows: vec![
-                    "copy target/release/{aggregator, verify-election, voter_stark → voter-stark} → dist/<name>/bin/".into(),
+                    format!("copy {}/release/{{aggregator, verify-election, voter_stark → voter-stark}} → dist/<name>/bin/", crate::cpu::of(v).target_dir.unwrap_or("target")),
+                    "write cpu.txt (the CPU flags the programs need)".into(),
                     "copy web/.next/standalone (without node_modules/sharp and node_modules/@img: unused, LGPL libvips), web/.next/static, web/public → dist/<name>/web/".into(),
                     "copy dist/.cache/<node>/{node, LICENSE} → dist/<name>/node/".into(),
                     "write start.sh (Linux) or start.cmd (Windows) and README.txt".into(),

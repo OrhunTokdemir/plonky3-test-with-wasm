@@ -1,3 +1,14 @@
 # `cargo xtask <task>`: project tasks (build, test, demo, release, GitHub runs). See xtask/src/main.rs.
 [alias]
 xtask = "run --quiet --manifest-path xtask/Cargo.toml --"
+
+# Native programs use AVX2 (x86-64-v3): Plonky3's BabyBear field has vectorized code only when
+# compiled with it. Every x86-64 CPU since ~2013 (Intel Haswell, AMD Excavator/Zen) and the GitHub
+# runners have AVX2. Builds for other CPUs set RUSTFLAGS instead (which replaces this) and use their
+# own target folder: `cargo xtask build native --cpu avx512|native|generic` (xtask/src/cpu.rs).
+# wasm builds (--target wasm32-unknown-unknown) are not affected.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

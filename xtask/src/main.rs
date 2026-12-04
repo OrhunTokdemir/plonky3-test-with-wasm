@@ -12,6 +12,7 @@
 //! steps are built from the task's arguments, so `plan` and the panel show exactly what `run`
 //! executes. Workflows call these tasks instead of repeating commands in YAML.
 
+mod cpu;
 mod dist;
 mod licenses;
 mod runner;

@@ -36,8 +36,9 @@ fn arch() -> &'static str {
     }
 }
 
-pub fn package_name(version: &str) -> String {
-    format!("voter-stark-{version}-{}-{}", os_name(), arch())
+/// `voter-stark-<version>-<os>-<arch><suffix>`, the suffix naming a non-default CPU build (cpu.rs).
+pub fn package_name(version: &str, suffix: &str) -> String {
+    format!("voter-stark-{version}-{}-{}{suffix}", os_name(), arch())
 }
 
 fn io<T>(r: std::io::Result<T>, what: impl std::fmt::Display) -> Result<T, String> {
@@ -217,13 +218,37 @@ pub fn bump_node(v: &Values) -> Result<Outcome, String> {
     Ok(Outcome::Done)
 }
 
-fn start_sh(version: &str) -> String {
+fn start_sh(version: &str, cpu: &crate::cpu::CpuTarget) -> String {
+    // Refuse early, with a clear message, on a CPU without the instructions the programs use
+    // (they would die with "Illegal instruction" otherwise).
+    let check = if cpu.flags.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"# This package is built for: {who}.
+if [ -r /proc/cpuinfo ]; then
+  have="$(grep -m1 '^flags' /proc/cpuinfo)"
+  for f in {flags}; do
+    case " $have " in
+      *" $f "*) ;;
+      *) echo "error: this package needs a CPU with '$f' ({id} build), which this machine does not have." >&2
+         echo "Use the standard voter-stark package (needs AVX2), or build one for this machine: cargo xtask dist --cpu generic" >&2
+         exit 3 ;;
+    esac
+  done
+fi
+"#,
+            who = cpu.who,
+            flags = cpu.flags.join(" "),
+            id = cpu.id,
+        )
+    };
     format!(
         r#"#!/bin/sh
 # Starts the voter-stark web test bench on http://127.0.0.1:${{PORT:-3000}} (reachable from this
 # machine only: the server starts heavy native jobs on request). Stop it with Ctrl+C.
 set -e
-HERE="$(cd "$(dirname "$0")" && pwd)"
+{check}HERE="$(cd "$(dirname "$0")" && pwd)"
 export VOTER_STARK_HOME="$HERE"
 export AGGREGATOR_BIN="$HERE/bin/aggregator"
 export VOTER_STARK_VERSION="{version}"
@@ -261,7 +286,7 @@ rem Node.js is included (node\): no installed Node is needed or used.
     s.replace('\n', "\r\n")
 }
 
-fn readme(version: &str, node: &str) -> String {
+fn readme(version: &str, node: &str, cpu: &crate::cpu::CpuTarget) -> String {
     let (start, x) = if cfg!(windows) { ("start.cmd", ".exe") } else { ("./start.sh", "") };
     let s = format!(
         "voter-stark {version} ({os}-{arch})
@@ -271,6 +296,7 @@ A research proof of concept for private, post-quantum voter eligibility (Plonky3
 ML-DSA-65). NOT audited and NOT for real elections.
 
 Requirements
+  - CPU: {who} (cpu.txt; build \"{cpu_id}\").
   - Nothing to install: Node.js {node} is included in node/ (its licence: node/LICENSE).
   - RAM: small elections need ~2-3 GB; aggregating 32-ballot groups needs ~8 GB per group.
 
@@ -297,15 +323,18 @@ Source and documentation: see the project's repository.
 ",
         os = os_name(),
         arch = arch(),
+        who = cpu.who,
+        cpu_id = cpu.id,
     );
     if cfg!(windows) { s.replace('\n', "\r\n") } else { s }
 }
 
 /// Assembles `dist/<name>/` from the build outputs and archives it with its `.sha256`.
-pub fn assemble(_: &Values) -> Result<Outcome, String> {
+pub fn assemble(v: &Values) -> Result<Outcome, String> {
     let r = root();
     let version = cargo_version(&r)?;
-    let name = package_name(&version);
+    let cpu = crate::cpu::of(v);
+    let name = package_name(&version, cpu.suffix);
     let dist = r.join("dist");
     let pkg = dist.join(&name);
     if pkg.exists() {
@@ -322,7 +351,7 @@ pub fn assemble(_: &Values) -> Result<Outcome, String> {
         io(std::fs::copy(&src, node_dir.join(&f)), format!("{} (run the Node.js step first)", src.display()))?;
     }
     for (from, to) in [("aggregator", "aggregator"), ("verify-election", "verify-election"), ("voter_stark", "voter-stark")] {
-        let src = r.join("target/release").join(exe(from));
+        let src = cpu.bin_dir().join(exe(from));
         io(std::fs::copy(&src, bin.join(exe(to))), src.display())?;
     }
     let standalone = r.join("web/.next/standalone");
@@ -341,14 +370,15 @@ pub fn assemble(_: &Values) -> Result<Outcome, String> {
         io(std::fs::write(pkg.join("start.cmd"), start_cmd(&version)), "start.cmd")?;
     } else {
         let p = pkg.join("start.sh");
-        io(std::fs::write(&p, start_sh(&version)), "start.sh")?;
+        io(std::fs::write(&p, start_sh(&version, &cpu)), "start.sh")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             io(std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)), "start.sh")?;
         }
     }
-    io(std::fs::write(pkg.join("README.txt"), readme(&version, &node.version)), "README.txt")?;
+    io(std::fs::write(pkg.join("README.txt"), readme(&version, &node.version, &cpu)), "README.txt")?;
+    io(std::fs::write(pkg.join("cpu.txt"), crate::cpu::cpu_txt(&cpu)), "cpu.txt")?;
     let components = crate::licenses::write_package_files(&pkg, &name, &node.version)?;
     println!("wrote LICENSE.txt and THIRD_PARTY_LICENSES.txt ({components} third-party components)");
     println!("assembled dist/{name}/ ({files} web files + 3 programs + Node.js {})", node.version);
@@ -419,10 +449,12 @@ pub fn smoke(v: &Values) -> Result<Outcome, String> {
     let archive = io(r.join(&v["archive"]).canonicalize(), &v["archive"])?;
     let file = archive.file_name().unwrap().to_string_lossy().to_string();
     let name = file.strip_suffix(".tar.gz").or_else(|| file.strip_suffix(".zip")).ok_or("not a .tar.gz or .zip")?.to_string();
-    let version = name
+    // voter-stark-<version>-<os>-<arch>[-avx512|-native|-compat]
+    let base = ["-avx512", "-native", "-compat"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
+    let version = base
         .strip_prefix("voter-stark-")
         .and_then(|s| s.rsplitn(3, '-').nth(2))
-        .ok_or("archive name must be voter-stark-<version>-<os>-<arch>")?
+        .ok_or("archive name must be voter-stark-<version>-<os>-<arch>[-<cpu>]")?
         .to_string();
 
     let sum = archive.with_file_name(format!("{file}.sha256"));
@@ -458,6 +490,33 @@ pub fn smoke(v: &Values) -> Result<Outcome, String> {
             }
         }
         println!("ok: LICENSE.txt, THIRD_PARTY_LICENSES.txt and node/LICENSE are in the package");
+
+        // 0. A package built for a CPU this machine does not have (e.g. AVX-512 on a runner
+        //    without it): check the files and that the start script refuses clearly, run nothing else.
+        let cpu_txt = io(std::fs::read_to_string(pkg.join("cpu.txt")), "cpu.txt (missing in the package)")?;
+        let missing = crate::cpu::missing_flags(&crate::cpu::flags_of_cpu_txt(&cpu_txt));
+        if !missing.is_empty() {
+            println!("note: this machine lacks {} (needed by this package): partial check only", missing.join(", "));
+            for f in ["bin/aggregator", "bin/verify-election", "bin/voter-stark", "README.txt", "node/node"] {
+                let p = pkg.join(if cfg!(windows) && f.starts_with("bin/") { format!("{f}.exe") } else { f.to_string() });
+                if !p.is_file() {
+                    return Err(format!("{f} is missing in the package"));
+                }
+            }
+            println!("ok: programs, README.txt and node/ are in the package");
+            if cfg!(windows) {
+                println!("note: no start-script CPU check on Windows (the programs check themselves)");
+                return Ok(());
+            }
+            let out = io(Command::new("sh").arg("start.sh").current_dir(&pkg).output(), "start.sh")?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            if out.status.code() != Some(3) || !err.contains("needs a CPU with") {
+                return Err(format!("start.sh should refuse with exit code 3 and a CPU message, got {:?}: {err}", out.status.code()));
+            }
+            println!("ok: start.sh refuses on this CPU: {}", err.lines().next().unwrap_or(""));
+            println!("PARTIAL: the programs were not run (this machine cannot run this build)");
+            return Ok(());
+        }
 
         // 1. CLI election, then the independent check of what it saved.
         check(&pkg, &bin.join(exe("voter-stark")), &["1"])?;

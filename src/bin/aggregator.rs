@@ -237,6 +237,20 @@ struct Response {
     group_roots: Vec<[u32; 8]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attacks: Vec<AttackResult>,
+    /// How this binary was built (vector instructions), so timings can be compared.
+    build: BuildInfo,
+}
+
+#[derive(Serialize)]
+struct BuildInfo {
+    /// `avx512`, `avx2` or `none` (see `voter_stark::cpu`).
+    simd: &'static str,
+}
+
+impl Default for BuildInfo {
+    fn default() -> Self {
+        Self { simd: voter_stark::cpu::simd_level() }
+    }
 }
 
 /// Exit when the parent process goes away (we get re-parented, so `parent_id` changes).
@@ -263,6 +277,7 @@ fn watch_parent() {
 fn watch_parent() {}
 
 fn main() {
+    voter_stark::cpu::cpu_guard();
     watch_parent();
     let response = run().unwrap_or_else(|error| Response {
         error: Some(error),
@@ -548,6 +563,7 @@ fn run() -> Result<Response, String> {
             .map(|r| r.map(|x| x.as_canonical_u32()))
             .collect(),
         attacks,
+        build: BuildInfo::default(),
     })
 }
 

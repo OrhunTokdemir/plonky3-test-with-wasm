@@ -11,6 +11,7 @@ const ELECTION_ID: u32 = 2026;
 /// Usage: `cargo run --release [-- <tree depth> [<turnout>]]` (default depth 3, i.e. 8 voters;
 /// default turnout: every voter, at most `2^MAX_TURNOUT_DEPTH`).
 fn main() {
+    voter_stark::cpu::cpu_guard();
     let depth: usize = match std::env::args().nth(1) {
         Some(a) => a.parse().ok().filter(|&d| depth_supported(d)).unwrap_or_else(|| {
             eprintln!("tree depth must be an integer in {MIN_DEPTH}..={MAX_DEPTH}");
