@@ -690,7 +690,7 @@ async function pollLoop(S: Session, job: JobState, stage: Stage): Promise<any> {
       elapsedMs: body.elapsedMs, error: body.error, pid: body.pid, limitMs: body.limitMs, deadlineAt: body.deadlineAt, keepAlive: body.keepAlive,
       cpu: body.cpu, cpuTempC: body.cpuTempC, cpuTempAvgC: body.cpuTempAvgC, cpuSensor: body.cpuSensor, cores: body.cores, critC: body.critC,
       thermalNote: body.thermalNote, duty: body.duty, paused: body.paused ?? null, stoppedMs: body.stoppedMs, hardStops: body.hardStops,
-      runShare: body.runShare, tempSeries: body.tempSeries, guardUnavailable: body.guardUnavailable,
+      runShare: body.runShare, tempSeries: body.tempSeries, guardUnavailable: body.guardUnavailable, build: body.build, expectedMs: body.expectedMs,
     });
     jobsChanged();
     // Stream the aggregator's stderr lines into the console (entries are append-only, capped).
@@ -783,7 +783,7 @@ export async function depthSweep(S: Session, depths: number[], workers: number, 
     onRow({
       depth, voters: 2 ** depth, proveWallMs: S.state.ballots.wallMs ?? 0, aggregateMs: r.aggregateMs, deriveMs: r.deriveMs, verifyMs: r.verifyMs,
       jobMs: agg.startedAt && agg.finishedAt ? agg.finishedAt - agg.startedAt : r.aggregateMs + r.deriveMs + r.verifyMs,
-      proofBytes: r.proofBytes, peakRssKb: r.peakRssKb, verify: r.verify, ram: r.ram,
+      proofBytes: r.proofBytes, peakRssKb: r.peakRssKb, verify: r.verify, ram: r.ram, simd: r.build?.simd ?? agg.build?.simd,
     });
   }
 }
@@ -827,13 +827,13 @@ export async function batchAttack(S: Session, kind: BatchAttack, k: number, skip
         break;
       case "duplicateAcrossGroups": {
         // The server sorts by nullifier key (limbs 0, 1) and fills groups of 2 in order. Copying
-        // the highest-key ballot over another puts the two copies last: [.., top | top] when the
-        // batch has an odd size, so they sit in different groups.
-        if (ballots.length < 3 || ballots.length % 2 === 0) throw new Error("needs an odd number of at least 3 ballots (the default test election has 3)");
+        // the 3rd-lowest ballot over the lowest one gives, sorted, [k2, k3 | k3, k4 | ...]: the two
+        // copies sit at the end of group 0 and the start of group 1, for any batch of 3 or more.
+        if (ballots.length < 3) throw new Error("needs at least 3 ballots");
         const keyLess = (a: number[], b: number[]) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
-        const top = ballots.reduce((m, b, i) => (keyLess(ballots[m].nullifier, b.nullifier) ? i : m), 0);
-        const victim = top === 0 ? 1 : 0;
-        ballots[victim] = { ...ballots[top], proof: ballots[top].proof.slice() };
+        const order = ballots.map((_, i) => i).sort((i, j) => (keyLess(ballots[i].nullifier, ballots[j].nullifier) ? -1 : keyLess(ballots[j].nullifier, ballots[i].nullifier) ? 1 : 0));
+        const [victim, , source] = order;
+        ballots[victim] = { ...ballots[source], proof: ballots[source].proof.slice() };
         maxGroupDepth = 1;
         break;
       }

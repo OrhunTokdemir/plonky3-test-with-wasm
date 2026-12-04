@@ -493,6 +493,7 @@ details.advanced[open] {
   background: var(--warn-bg);
 }
 .status-running,
+.status-na,
 .status-idle {
   color: var(--muted);
   font-weight: 500;

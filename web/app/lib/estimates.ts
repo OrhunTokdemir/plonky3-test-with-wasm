@@ -30,6 +30,19 @@ export const MERGE_SECONDS = 15;
 export const MERGE_VERIFY_SECONDS = 3;
 /** How much slower the generic build (`--cpu generic`, no vector code) is than the AVX2 build: 5.4–5.5x measured. */
 export const GENERIC_SLOWDOWN = 6;
+/**
+ * Server time per build, relative to AVX2 (`simd` from `aggregator --build-info`): AVX-512 38 s vs 55 s per 32-slot
+ * group; generic 108 s vs 19.6 s for the CLI election (measured on an i7-1165G7).
+ */
+export const BUILD_FACTOR: Record<string, number> = { avx512: 0.7, avx2: 1, none: 5.5 };
+/** The build the page's server runs (set from /api/info); unknown = AVX2 figures. */
+let currentBuild: string | null = null;
+export function setAggregatorBuild(simd: string | null | undefined) {
+  currentBuild = simd ?? null;
+}
+/** The build the estimates are for (null: unknown, AVX2 figures). */
+export const aggregatorBuildForEstimates = () => currentBuild;
+const factorOf = (simd: string | null | undefined) => BUILD_FACTOR[simd ?? "avx2"] ?? 1;
 /** One ballot proof in one browser worker, seconds. */
 export const PROVE_SECONDS = 1.1;
 
@@ -58,7 +71,7 @@ export type AggPlan = {
  * `options_for_budget` and `Plan::new` in src/election.rs. `merge: false` forces separate group proofs.
  * `groupsAtOnce` (the request's `parallel`) proves fewer groups at once than the budget allows: cooler, slower.
  */
-export function aggPlan(turnout: number, budgetGb = DEFAULT_BUDGET_GB, cores = 8, merge = true, groupsAtOnce: number | null = null): AggPlan {
+export function aggPlan(turnout: number, budgetGb = DEFAULT_BUDGET_GB, cores = 8, merge = true, groupsAtOnce: number | null = null, simd: string | null = currentBuild, maxGroupDepth: number | null = null): AggPlan {
   const n = Math.max(1, Math.min(turnout, MAX_TURNOUT));
   const room = budgetGb - RAM_HEADROOM_GB;
   let maxGd = 1;
@@ -68,7 +81,7 @@ export function aggPlan(turnout: number, budgetGb = DEFAULT_BUDGET_GB, cores = 8
       break;
     }
   }
-  const groupDepth = Math.min(groupDepthFor(n), maxGd);
+  const groupDepth = Math.min(groupDepthFor(n), maxGd, maxGroupDepth ?? MAX_GROUP_DEPTH);
   const groups = Math.ceil(n / 2 ** groupDepth);
   const most = Math.max(1, Math.min(Math.floor(room / GROUP_RAM_GB[groupDepth]), Math.max(1, cores), groups));
   const parallel = groupsAtOnce ? Math.max(1, Math.min(groupsAtOnce, most)) : most;
@@ -80,13 +93,14 @@ export function aggPlan(turnout: number, budgetGb = DEFAULT_BUDGET_GB, cores = 8
   const mergeS = doMerge ? (groups - 1) * (MERGE_SECONDS + MERGE_VERIFY_SECONDS) : 0;
   return {
     turnout: n, groupDepth, groups, parallel, merge: doMerge, mergeLevels,
-    seconds: build + prove + verify + mergeS + 3,
+    seconds: Math.round((build + prove + verify + mergeS) * factorOf(simd)) + 3,
     ramGb: Math.max(GROUP_RAM_GB[groupDepth] * parallel, doMerge ? MERGE_RAM_GB : 0),
   };
 }
 
 /** Server aggregation job for `turnout` ballots, end to end, s. */
-export const aggSeconds = (turnout: number, budgetGb = DEFAULT_BUDGET_GB, groupsAtOnce: number | null = null) => aggPlan(turnout, budgetGb, 8, true, groupsAtOnce).seconds;
+export const aggSeconds = (turnout: number, budgetGb = DEFAULT_BUDGET_GB, groupsAtOnce: number | null = null, simd: string | null = currentBuild) =>
+  aggPlan(turnout, budgetGb, 8, true, groupsAtOnce, simd).seconds;
 
 export function proveSeconds(ballots: number, workers: number): number {
   return Math.ceil(ballots / Math.max(1, workers)) * PROVE_SECONDS + 1;

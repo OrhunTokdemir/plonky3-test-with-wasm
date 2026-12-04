@@ -6,7 +6,7 @@ import { fmtBytes, fmtMs, hexDigest, stamp, stats, type Stats } from "./format";
 import { GLOSSARY } from "./glossary";
 import type { SuiteState } from "./suite";
 import { TESTS } from "./tests";
-import { NUM_CANDIDATES, statementParts, type AggRam, type AppState, type AttackStage, type BenchRow, type CpuSettings, type ServerInfo, type SweepRow, type TestStatus } from "./types";
+import { NUM_CANDIDATES, simdLabel, statementParts, type AggRam, type AppState, type AttackStage, type BenchRow, type CpuSettings, type ServerInfo, type SweepRow, type TestStatus } from "./types";
 
 /** What the thermal guard did during a job (job fields; reports keep the same names). */
 export type CpuRun = {
@@ -51,6 +51,8 @@ export type PhaseReport = {
 
 export type SuiteReport = {
   startedAt?: string;
+  /** Aggregator build of its server jobs (newer reports). */
+  build?: string;
   depth?: number;
   source?: string;
   circuit: boolean;
@@ -74,6 +76,11 @@ export type Report = {
   deviceNotes?: string;
   server?: ServerInfo;
   outcome: "passed" | "failed" | "incomplete";
+  /**
+   * Aggregator build (vector code: avx512 | avx2 | none) the server jobs of this report ran on; from the jobs,
+   * else the server's build at report time. Not private (it identifies no machine). Newer reports only.
+   */
+  aggregatorBuild?: string;
   steps: { step: string; status: string; durationMs: number | null; error?: string }[];
   setup?: { electionId: number; root: string; signatureBytes: number; registrarFingerprint?: string; setupMs: number; leaves: string[] };
   phases: PhaseReport[];
@@ -134,7 +141,7 @@ function suiteReport(suite: SuiteState): SuiteReport {
       tests.push({ id: key, group: t.group, title: t.title, variant, what: t.what, why: t.why, expected: t.expected, status: r.status, detail: r.detail, ms: r.ms });
     }
   }
-  return { startedAt: suite.startedAt ? new Date(suite.startedAt).toISOString() : undefined, depth: suite.depth, source: suite.source, circuit: suite.circuit, tests };
+  return { startedAt: suite.startedAt ? new Date(suite.startedAt).toISOString() : undefined, build: suite.build, depth: suite.depth, source: suite.source, circuit: suite.circuit, tests };
 }
 
 export function buildReport(
@@ -171,7 +178,7 @@ export function buildReport(
         : {}),
       ...(r
         ? {
-            aggregateMs: r.aggregateMs, simd: r.build?.simd, deriveMs: r.deriveMs, verifyMs: r.verifyMs, proofBytes: r.proofBytes, peakRssKb: r.peakRssKb,
+            aggregateMs: r.aggregateMs, simd: r.build?.simd ?? a.build?.simd ?? undefined, deriveMs: r.deriveMs, verifyMs: r.verifyMs, proofBytes: r.proofBytes, peakRssKb: r.peakRssKb,
             verify: r.verify, electionId: sp!.electionId, eligibilityRoot: hexDigest(sp!.root), receiptRoot: hexDigest(sp!.commitment),
             tally: sp!.tally.slice(0, NUM_CANDIDATES), proofFile: r.proofFile, ballotDir: r.ballotDir, ballotCount: sp!.count,
             groups: r.groups?.length, groupSize: r.groupDepth != null ? 2 ** r.groupDepth : undefined, parallel: r.parallel,
@@ -221,6 +228,11 @@ export function buildReport(
     ...(opts.includePrivate && opts.deviceNotes?.trim() ? { deviceNotes: opts.deviceNotes.trim() } : {}),
     ...(opts.includePrivate && opts.server ? { server: opts.server } : {}),
     outcome,
+    ...(() => {
+      const fromServer = opts.server?.aggregatorBuild && "simd" in opts.server.aggregatorBuild ? opts.server.aggregatorBuild.simd : undefined;
+      const b = aggregation?.simd ?? st.agg?.build?.simd ?? opts.suite?.build ?? opts.sweep?.find((x) => x.simd)?.simd ?? fromServer;
+      return b ? { aggregatorBuild: b } : {};
+    })(),
     steps,
     ...(e ? { setup: { electionId: e.electionId, root: hexDigest(e.root), signatureBytes: e.rootSignature.length, registrarFingerprint: e.fingerprint, setupMs: e.setupMs, leaves: Array.from({ length: Math.min(e.voters, REPORT_LEAVES) }, (_, i) => hexDigest(e.leaves.slice(i * 8, i * 8 + 8))) } } : {}),
     phases,
@@ -311,7 +323,7 @@ export function compareRows(reports: Report[]): CompareRow[] {
     row("Proofs / s", (r) => round(par(r)?.proofsPerSec, 2)),
     row("Ballot proof (KiB)", (r) => round(par(r)?.avgProofKiB, 1)),
     row("Aggregate (ms)", (r) => round(r.aggregation?.aggregateMs)),
-    row("Aggregator build", (r) => r.aggregation?.simd),
+    row("Aggregator build", (r) => (r.aggregation?.simd ?? r.aggregatorBuild ? simdLabel(r.aggregation?.simd ?? r.aggregatorBuild) : undefined)),
     row("Derive key (ms)", (r) => round(r.aggregation?.deriveMs)),
     row("Server job total (ms)", (r) => round(r.aggregation?.totalMs ?? undefined)),
     row("Stopped by thermal guard (ms)", (r) => round(r.aggregation?.stoppedMs)),
@@ -381,6 +393,11 @@ function temperatureHtml(a: CpuRun): string {
   return `<h3>CPU temperature during the job</h3>${thermalSvg(s.map((p) => p.at), [{ label: "Package", values: s.map((p) => p.pkg) }, { label: "Hottest core", values: s.map((p) => p.max) }], refs)}`;
 }
 
+/** "AVX-512 build (x86-64-v4)", "AVX2 build (x86-64-v3)", "generic build (no vector code)". */
+export function buildText(simd: string): string {
+  return simd === "avx512" ? "AVX-512 build (x86-64-v4)" : simd === "avx2" ? "AVX2 build (x86-64-v3)" : simd === "none" ? "generic build (x86-64, no vector code)" : `${simd} build`;
+}
+
 export function reportHtml(r: Report, compare: Report[] = []): string {
   const a = r.aggregation;
   const statusClass = r.outcome === "passed" ? "ok" : r.outcome === "failed" ? "bad" : "warn";
@@ -388,6 +405,7 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
 
   sections.push(`<section><h2>Summary</h2>${kv([
     ["Outcome", r.outcome],
+    ["Aggregator build", r.aggregatorBuild ? buildText(r.aggregatorBuild) : undefined],
     ["Run", `${r.kind === "loaded" ? "loaded server job" : "full run"} · ${r.createdAt}`],
     ["Tree depth", `${r.settings.depth} (${r.settings.voters} voters)`],
     ["Browser workers", r.settings.workers],
@@ -455,7 +473,7 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
       ["Merge", a.mergeMs != null ? `${fmtMs(a.mergeMs)}; merge tree verify → ${a.mergeVerify}` : undefined],
       ["Peak RAM per stage", a.ram ? Object.entries(a.ram).filter(([, v]) => v).map(([k, v]) => `${k.replace(/Kb$/, "")} ${fmtBytes((v as number) * 1024)}`).join(", ") : undefined],
       ["Aggregate", a.aggregateMs != null ? fmtMs(a.aggregateMs) : undefined],
-      ["Aggregator build", a.simd],
+      ["Aggregator build", a.simd ? buildText(a.simd) : undefined],
       ["Derive verifier key", a.deriveMs != null ? fmtMs(a.deriveMs) : undefined],
       ["Verify", a.verifyMs != null ? `${fmtMs(a.verifyMs)} → ${a.verify}` : undefined],
       ["Server job total", a.totalMs != null ? fmtMs(a.totalMs) : undefined],
@@ -479,11 +497,12 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
   if (r.suite?.tests.length) {
     const st = r.suite.tests;
     const pass = st.filter((t) => t.status === "pass").length;
-    sections.push(`<section><h2>Security tests</h2><p>${pass}/${st.length} checks passed (attack rejected) on a ${r.suite.source === "run" ? "Run-test" : "fresh test"} election${r.suite.depth ? ` of depth ${r.suite.depth}` : ""}.${st.some((t) => t.status === "fail") ? ' <b class="badtext">FAIL means the attack was accepted: a security bug.</b>' : ""}</p>${table(["Test", "We try", "Why it matters", "Expected", "Result", "Technical detail"], st.map((t) => [t.title + (t.variant ? ` (${t.variant})` : ""), t.what, t.why, t.expected, t.status === "pass" ? "PASS ✓ rejected" : t.status === "fail" ? "FAIL ✗ accepted" : "ERROR (not run)", t.detail]))}</section>`);
+    const na = st.filter((t) => t.status === "skipped").length;
+    sections.push(`<section><h2>Security tests</h2><p>${pass}/${st.length - na} checks passed (attack rejected) on a ${r.suite.source === "run" ? "Run-test" : "fresh test"} election${r.suite.depth ? ` of depth ${r.suite.depth}` : ""}${na ? `; ${na} not applicable to this election (N/A)` : ""}${r.suite.build ? `; server jobs on the ${esc(buildText(r.suite.build))}` : ""}.${st.some((t) => t.status === "fail") ? ' <b class="badtext">FAIL means the attack was accepted: a security bug.</b>' : ""}</p>${table(["Test", "We try", "Why it matters", "Expected", "Result", "Technical detail"], st.map((t) => [t.title + (t.variant ? ` (${t.variant})` : ""), t.what, t.why, t.expected, t.status === "pass" ? "PASS ✓ rejected" : t.status === "fail" ? "FAIL ✗ accepted" : t.status === "skipped" ? "N/A (not applicable)" : "ERROR (not run)", t.detail]))}</section>`);
   }
 
   if (r.sweep?.length) {
-    sections.push(`<section><h2>Group-size sweep</h2>${table(["Depth", "Group size", "Proving (browser)", "Aggregate", "Derive key", "Verify", "Whole job", "Proof size", "Peak RAM", "Verified"], r.sweep.map((x) => [x.depth, x.voters, fmtMs(x.proveWallMs), fmtMs(x.aggregateMs), fmtMs(x.deriveMs), fmtMs(x.verifyMs), fmtMs(x.jobMs), fmtBytes(x.proofBytes), x.peakRssKb ? fmtBytes(x.peakRssKb * 1024) : "–", x.verify]))}${barChart(r.sweep.map((x) => ({ label: `${x.voters} voters`, value: x.aggregateMs / 1000 })), "s aggregation", "#1d4ed8")}</section>`);
+    sections.push(`<section><h2>Group-size sweep</h2>${table(["Depth", "Group size", "Build", "Proving (browser)", "Aggregate", "Derive key", "Verify", "Whole job", "Proof size", "Peak RAM", "Verified"], r.sweep.map((x) => [x.depth, x.voters, x.simd ? simdLabel(x.simd) : "–", fmtMs(x.proveWallMs), fmtMs(x.aggregateMs), fmtMs(x.deriveMs), fmtMs(x.verifyMs), fmtMs(x.jobMs), fmtBytes(x.proofBytes), x.peakRssKb ? fmtBytes(x.peakRssKb * 1024) : "–", x.verify]))}${barChart(r.sweep.map((x) => ({ label: `${x.voters} voters`, value: x.aggregateMs / 1000 })), "s aggregation", "#1d4ed8")}</section>`);
   }
 
   if (r.attacks?.length) {

@@ -52,8 +52,10 @@ export function verdict(st: AppState, suite?: SuiteState): VerdictLine[] {
       meaning: "Each voter checked, with a personal receipt, that their own vote is inside the aggregate, without seeing other votes.",
     },
     {
-      ok: s ? s.fail === 0 && s.error === 0 : null,
-      label: s ? `Security tests: ${s.pass}/${s.total} attacks rejected${s.fail ? `, ${s.fail} ACCEPTED` : ""}${s.error ? `, ${s.error} could not run` : ""}` : "Security tests: not run",
+      ok: s && s.total > s.skipped ? s.fail === 0 && s.error === 0 : null,
+      label: s
+        ? `Security tests: ${s.pass}/${s.total - s.skipped} attacks rejected${s.fail ? `, ${s.fail} ACCEPTED` : ""}${s.error ? `, ${s.error} could not run` : ""}${s.skipped ? `, ${s.skipped} not applicable` : ""}`
+        : "Security tests: not run",
       meaning: "Forged voter lists, manipulated ballots, batches, aggregate proofs and receipts were all refused.",
     },
   ];

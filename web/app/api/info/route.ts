@@ -4,7 +4,7 @@
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import os from "node:os";
-import { BIN, REPO, checkLeftovers } from "../aggregate/jobs";
+import { BIN, REPO, aggregatorBuild, checkLeftovers } from "../aggregate/jobs";
 import { readTemps } from "../aggregate/platform";
 
 export const runtime = "nodejs";
@@ -23,7 +23,7 @@ export async function GET() {
   const cpus = os.cpus();
   // Opening the page also stops an aggregator a hard-killed earlier server left behind (jobs.ts).
   void checkLeftovers();
-  const [commit, bin, temp] = await Promise.all([gitCommit(), stat(BIN).catch(() => null), readTemps()]);
+  const [commit, bin, temp, build] = await Promise.all([gitCommit(), stat(BIN).catch(() => null), readTemps(), aggregatorBuild()]);
   return Response.json(
     {
       ok: true,
@@ -35,6 +35,7 @@ export async function GET() {
       arch: os.arch(),
       node: process.version,
       aggregatorBuiltAt: bin ? bin.mtime.toISOString() : null,
+      aggregatorBuild: build,
       gitCommit: commit,
       // Set by a release package's start script; null when run from the repository.
       version: process.env.VOTER_STARK_VERSION ?? null,

@@ -88,6 +88,8 @@ export type BallotsState = {
 export type SweepRow = {
   depth: number; voters: number; proveWallMs: number; aggregateMs: number; deriveMs: number; verifyMs: number; jobMs: number;
   proofBytes: number; peakRssKb?: number; verify: string;
+  /** Aggregator build of the row (avx512 | avx2 | none; older reports lack it). */
+  simd?: string;
   /** Peak RAM per stage (KiB). */
   ram?: AggRam;
 };
@@ -181,6 +183,9 @@ export type JobState = {
   hardStops?: number;
   runShare?: number;
   tempSeries?: { at: number; pkg: number; max: number }[];
+  /** Vector code of the aggregator that runs the job (older servers lack it), and its expected run time (ms). */
+  build?: { simd: string } | null;
+  expectedMs?: number;
   /** Thermal guard unavailable when the job started (the user chose to start anyway). */
   guardUnavailable?: string;
 };
@@ -217,6 +222,14 @@ export type AppState = {
   busy: string | null;
 };
 
+/** `aggregator --build-info`: the vector code of the server's aggregator and what its CPU supports. */
+export type AggregatorBuild = { simd: string; cpu: { avx2: boolean; avx512: boolean } } | { error: string };
+
+/** "AVX-512", "AVX2", "generic (no vector code)". */
+export function simdLabel(simd: string | null | undefined): string {
+  return simd === "avx512" ? "AVX-512" : simd === "avx2" ? "AVX2" : simd === "none" ? "generic (no vector code)" : "unknown";
+}
+
 export type ServerInfo = {
   cpuModel: string;
   logicalCores: number;
@@ -226,6 +239,8 @@ export type ServerInfo = {
   arch: string;
   node: string;
   aggregatorBuiltAt: string | null;
+  /** The aggregator's build (older servers lack it). */
+  aggregatorBuild?: AggregatorBuild;
   gitCommit: string | null;
   /** Release version (release package only). */
   version?: string | null;

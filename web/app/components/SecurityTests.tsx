@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { fmtEstimate } from "../lib/estimates";
 import { fmtMs } from "../lib/format";
-import { SUITE_TURNOUT, resultKeys, suiteSeconds, summarize, type SuiteState } from "../lib/suite";
+import { GROUP_TEST_MIN_BALLOTS, SUITE_TURNOUT, isGroupTest, resultKeys, suiteSeconds, summarize, type SuiteState } from "../lib/suite";
 import { GROUPS, SUITE_PRESETS, TESTS, presetSelection, type SuitePreset, type TestDef } from "../lib/tests";
 import type { TestResult } from "../lib/types";
 import { Explainer, Status } from "./Explainer";
@@ -14,8 +14,8 @@ function ResultCell({ r, running }: { r?: TestResult; running: boolean }) {
   if (!r) return <Status kind="idle" />;
   return (
     <span className="result-cell">
-      <Status kind={r.status === "pass" ? "pass" : r.status === "fail" ? "fail" : "error"}>
-        {r.status === "pass" ? "PASS ✓ rejected" : r.status === "fail" ? "FAIL ✗ accepted" : "ERROR: not run"}
+      <Status kind={r.status === "pass" ? "pass" : r.status === "fail" ? "fail" : r.status === "skipped" ? "na" : "error"}>
+        {r.status === "pass" ? "PASS ✓ rejected" : r.status === "fail" ? "FAIL ✗ accepted" : r.status === "skipped" ? "N/A – not applicable" : "ERROR: not run"}
       </Status>
       <details className="details">
         <summary>details</summary>
@@ -44,6 +44,8 @@ export function SecurityTests({ suite, busy, runElection, workers, onRun }: {
   const est = suiteSeconds(selected, circuit, turnout, workers, usesFresh);
   const sum = summarize(suite);
   const running = suite.running;
+  // Group tests need two groups: at least 3 ballots (the fresh test election has 3).
+  const groupTestsNa = turnout < GROUP_TEST_MIN_BALLOTS;
 
   function applyPreset(p: SuitePreset) {
     const s = presetSelection(p);
@@ -97,11 +99,12 @@ export function SecurityTests({ suite, busy, runElection, workers, onRun }: {
 
       {sum.total > 0 && (
         <p className={`suite-summary ${sum.fail ? "bad" : ""}`}>
-          Last run: <b>{sum.pass} passed</b>
+          Last run:{" "}
+          {sum.total === sum.skipped ? <b>nothing applicable to this election</b> : <b>{sum.pass} passed</b>}
           {sum.fail > 0 && <b className="bad-text"> · {sum.fail} FAILED (attack accepted: security bug)</b>}
           {sum.error > 0 && <span> · {sum.error} could not run</span>}
-          {" "}
-          of {sum.total}
+          {sum.total > sum.skipped && <> of {sum.total - sum.skipped}</>}
+          {sum.skipped > 0 && <span className="muted"> · {sum.skipped} not applicable to this election</span>}
           {suite.finishedAt && suite.startedAt && <span className="muted"> · took {fmtMs(suite.finishedAt - suite.startedAt)}</span>}
           {running && <span className="muted"> · running…</span>}
         </p>
@@ -146,7 +149,10 @@ export function SecurityTests({ suite, busy, runElection, workers, onRun }: {
                         <input type="checkbox" checked={selected.includes(t.id)} onChange={(e) => toggle([t.id], e.target.checked)} disabled={busy} aria-label={`select ${t.title}`} />
                       </td>
                       <td>
-                        <div className="test-title">{t.title}</div>
+                        <div className="test-title">
+                          {t.title}
+                          {isGroupTest(t) && groupTestsNa && <span className="muted small"> · N/A with this election (needs {GROUP_TEST_MIN_BALLOTS}+ ballots)</span>}
+                        </div>
                         <div className="small">
                           <span className="muted">We try:</span> {t.what}
                         </div>

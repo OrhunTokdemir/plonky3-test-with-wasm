@@ -1,7 +1,7 @@
 // Security test suite runner: sets up whatever the selected tests need (election, honest ballots,
 // honest aggregate), runs each test, and grades it: PASS = the attack was rejected.
 
-import { aggSeconds, proveSeconds } from "./estimates";
+import { aggPlan, groupDepthFor, proveSeconds } from "./estimates";
 import { aggregate, ballotAttack, batchAttack, createElection, log, packageAttack, proveAll, receiptAttack, type Session } from "./stages";
 import { TESTS, type TestDef } from "./tests";
 import type { AttackRow, TestResult } from "./types";
@@ -15,6 +15,8 @@ export type SuiteState = {
   circuit: boolean;
   depth?: number;
   source?: "fresh" | "run";
+  /** Aggregator build (avx512 | avx2 | none) of the suite's server jobs. */
+  build?: string;
   startedAt?: number;
   finishedAt?: number;
 };
@@ -30,13 +32,30 @@ export function resultKeys(ids: string[], circuit: boolean): string[] {
 export const SUITE_DEPTH = 2;
 export const SUITE_TURNOUT = 3;
 
+/**
+ * Group depth for the suite's honest aggregate of `n` ballots, so the group and merge tests have at least two groups
+ * to attack: groups of 2 up to 8 ballots; one size smaller than a single group would be (9..32 ballots: 2 groups and
+ * a merge, about as fast as one group); undefined when the plan already has several groups.
+ */
+export function suiteGroupDepth(n: number): number | undefined {
+  if (n <= 8) return 1;
+  return aggPlan(n).groups < 2 ? Math.max(1, groupDepthFor(n) - 1) : undefined;
+}
+
+/** Group tests (two groups, or two copies in two groups) need at least 3 ballots. */
+export const GROUP_TEST_MIN_BALLOTS = 3;
+export const isGroupTest = (t: TestDef) => (t.group === "aggregate" && !!t.groups) || (t.group === "batch" && t.kind === "duplicateAcrossGroups");
+const notApplicable = (n: number) => `not applicable: needs at least two groups, so at least ${GROUP_TEST_MIN_BALLOTS} ballots (this election has ${n})`;
+
 export function suiteSeconds(ids: string[], circuit: boolean, turnout: number, workers: number, freshElection: boolean): number {
   const sel = TESTS.filter((t) => ids.includes(t.id));
   let s = freshElection ? 2 : 0;
   for (const t of sel) s += t.estS + (t.group === "batch" && circuit && t.circuit ? t.estS : 0);
   if (sel.some(needsVotes)) s += proveSeconds(turnout, workers);
   // The honest aggregate of the test election: groups of 2, merged.
-  if (sel.some((t) => t.group === "aggregate" || t.group === "receipt")) s += (turnout <= SUITE_TURNOUT ? 150 : aggSeconds(turnout)) + 3;
+  if (sel.some((t) => t.group === "aggregate" || t.group === "receipt")) {
+    s += aggPlan(turnout, undefined, 8, true, null, undefined, suiteGroupDepth(turnout) ?? null).seconds + 3;
+  }
   return s;
 }
 
@@ -49,6 +68,8 @@ export function summarize(suite: SuiteState) {
     pass: rs.filter((r) => r.status === "pass").length,
     fail: rs.filter((r) => r.status === "fail").length,
     error: rs.filter((r) => r.status === "error").length,
+    /** Not applicable to this election (e.g. group tests with fewer than 3 ballots): neither passed nor failed. */
+    skipped: rs.filter((r) => r.status === "skipped").length,
     total: rs.length,
   };
 }
@@ -115,8 +136,13 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
 
     // 4. Bad batches.
     const k = e.participants.length > 1 ? 1 : 0;
+    const nBallots = accepted().length;
     for (const t of tests) {
       if (t.group !== "batch") continue;
+      if (isGroupTest(t) && nBallots < GROUP_TEST_MIN_BALLOTS) {
+        for (const key of resultKeys([t.id], opts.circuit)) done(key, { status: "skipped", detail: notApplicable(nBallots), ms: 0 });
+        continue;
+      }
       await run(t.id, () => batchAttack(S, t.kind, k, false));
       if (opts.circuit && t.circuit) await run(`${t.id}:circuit`, () => batchAttack(S, t.kind, k, true));
     }
@@ -130,9 +156,9 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
         log(S, "attacks", `security tests: building the honest aggregate${aggTests.length ? " and trying forged ones" : ""} (server job)`);
         out.running = "aggregate";
         notify();
-        // Small test election: groups of 2 so the group and merge checks have something to attack.
-        const small = e.participants.length <= 8;
-        res = await aggregate(S, { aggregateAttacks: aggTests.length > 0, maxGroupDepth: small ? 1 : undefined });
+        // At least two groups (and a merge), so the group and merge checks have something to attack.
+        res = await aggregate(S, { aggregateAttacks: aggTests.length > 0, maxGroupDepth: suiteGroupDepth(accepted().length) });
+        out.build = res.build?.simd ?? S.state.agg?.build?.simd ?? undefined;
         out.running = null;
       } catch (err) {
         if (err instanceof CancelledError) throw err;
@@ -143,7 +169,7 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
         if (t.group !== "aggregate") continue;
         const a = res.attacks?.find((x) => x.name.includes(t.match));
         const oneGroup = (res.groups?.length ?? 1) < 2;
-        if (!a && t.groups && oneGroup) done(t.id, { status: "error", detail: "needs an aggregate of at least two groups (this one has one)", ms: 0 });
+        if (!a && t.groups && oneGroup) done(t.id, { status: "skipped", detail: notApplicable(accepted().length), ms: 0 });
         else if (!a) done(t.id, { status: "error", detail: "the server returned no result for this check (rebuild the aggregator: npm run aggregator)", ms: 0 });
         else done(t.id, { status: a.rejected ? "pass" : "fail", detail: `${a.name}: ${a.detail}`, ms: 0 });
       }
@@ -153,7 +179,11 @@ export async function runSuite(S: Session, out: SuiteState, notify: () => void, 
     out.running = null;
     out.finishedAt = Date.now();
     const sum = summarize(out);
-    log(S, "attacks", `security tests finished: ${sum.pass} passed, ${sum.fail} FAILED, ${sum.error} could not run`, sum.fail ? "error" : sum.error ? "warn" : "info");
+    log(
+      S, "attacks",
+      `security tests finished: ${sum.pass} passed, ${sum.fail} FAILED, ${sum.error} could not run${sum.skipped ? `, ${sum.skipped} not applicable to this election` : ""}`,
+      sum.fail ? "error" : sum.error ? "warn" : "info",
+    );
     notify();
   }
 }

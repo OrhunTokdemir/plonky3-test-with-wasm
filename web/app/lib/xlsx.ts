@@ -2,7 +2,7 @@
 // Supports several sheets of strings and numbers, a bold header row, column widths and frozen
 // header panes; that is all a test report needs.
 
-import { compareRows, cpuProtectionText, type Report } from "./report";
+import { buildText, compareRows, cpuProtectionText, type Report } from "./report";
 
 export type Cell = string | number | boolean | null | undefined;
 export type Sheet = { name: string; rows: Cell[][]; widths?: number[]; header?: boolean };
@@ -180,6 +180,7 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
   const summary: Cell[][] = [
     ["Field", "Value"],
     ["Outcome", r.outcome],
+    ["Aggregator build", r.aggregatorBuild ? buildText(r.aggregatorBuild) : undefined],
     ["Created", r.createdAt],
     ["Run kind", r.kind],
     ["Tree depth", r.settings.depth],
@@ -249,7 +250,7 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
     sheets.splice(1, 0, { name: "Verdict", rows: [["", "Statement", "What it means"], ...r.verdict.map((v): Cell[] => [v.ok === null ? "not run" : v.ok ? "yes" : "NO", v.label, v.meaning])], widths: [9, 60, 100] });
   }
   if (r.suite?.tests.length) {
-    sheets.push({ name: "Security tests", rows: [["Test", "Variant", "We try", "Why it matters", "Expected", "Result", "ms", "Technical detail"], ...r.suite.tests.map((t): Cell[] => [t.title, t.variant, t.what, t.why, t.expected, t.status === "pass" ? "PASS (rejected)" : t.status === "fail" ? "FAIL (accepted)" : "ERROR", t.ms, t.detail])], widths: [32, 14, 50, 50, 30, 16, 9, 90] });
+    sheets.push({ name: "Security tests", rows: [["Test", "Variant", "We try", "Why it matters", "Expected", "Result", "ms", "Technical detail"], ...r.suite.tests.map((t): Cell[] => [t.title, t.variant, t.what, t.why, t.expected, t.status === "pass" ? "PASS (rejected)" : t.status === "fail" ? "FAIL (accepted)" : t.status === "skipped" ? "N/A (not applicable)" : "ERROR", t.ms, t.detail])], widths: [32, 14, 50, 50, 30, 16, 9, 90] });
   }
   const temps = r.aggregation?.tempSeries;
   if (temps?.length) {
@@ -261,7 +262,7 @@ export function reportXlsx(r: Report, compare: Report[] = []): Uint8Array {
     });
   }
   if (r.sweep?.length) {
-    sheets.push({ name: "Group-size sweep", rows: [["Depth", "Group size", "Proving ms", "Aggregate ms", "Derive ms", "Verify ms", "Job ms", "Proof bytes", "Peak RAM KiB", "Verify"], ...r.sweep.map((x): Cell[] => [x.depth, x.voters, x.proveWallMs, x.aggregateMs, x.deriveMs, x.verifyMs, x.jobMs, x.proofBytes, x.peakRssKb, x.verify])], widths: [7, 8, 12, 13, 11, 10, 11, 12, 13, 12] });
+    sheets.push({ name: "Group-size sweep", rows: [["Depth", "Group size", "Build", "Proving ms", "Aggregate ms", "Derive ms", "Verify ms", "Job ms", "Proof bytes", "Peak RAM KiB", "Verify"], ...r.sweep.map((x): Cell[] => [x.depth, x.voters, x.simd ?? "", x.proveWallMs, x.aggregateMs, x.deriveMs, x.verifyMs, x.jobMs, x.proofBytes, x.peakRssKb, x.verify])], widths: [7, 8, 9, 12, 13, 11, 10, 11, 12, 13, 12] });
   }
   const oldAttacks = r.phases.flatMap((p) => (p.attacks ?? []).map((x): Cell[] => [p.name, x.attack, "", "", x.result]));
   if (r.attacks?.length || oldAttacks.length) {

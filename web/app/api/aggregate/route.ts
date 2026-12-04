@@ -63,6 +63,6 @@ export async function POST(request: Request) {
   if (req.guardUnavailable !== undefined && typeof req.guardUnavailable !== "string") return Response.json({ ok: false, error: "guardUnavailable must be a string" }, { status: 400 });
   const cpu = parseCpu(req.cpu);
   if (typeof cpu === "string") return Response.json({ ok: false, error: cpu }, { status: 400 });
-  const job = startJob(body, depth, req.ballots.length, req.keepAlive === true, req.resumeOf as string | undefined, req.budgetGb as number | undefined, cpu, (req.guardUnavailable as string | undefined)?.slice(0, 300));
+  const job = startJob(body, depth, req.ballots.length, req.keepAlive === true, req.resumeOf as string | undefined, req.budgetGb as number | undefined, cpu, (req.guardUnavailable as string | undefined)?.slice(0, 300), (req.parallel as number | undefined) ?? null);
   return Response.json({ ok: true, jobId: job.id, status: job.status, stage: job.stage }, { status: 202 });
 }

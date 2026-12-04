@@ -174,6 +174,8 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   for the live chart and the pre-start check.
 - `src/cpu.rs`: `simd_level()` (avx512 | avx2 | none, from `cfg!(target_feature)`) and
   `cpu_guard()`, called first in the three `main`s (clear message instead of SIGILL).
+  `aggregator --build-info` prints `{ simd, cpu: { avx2, avx512 } }` (checked before `cpu_guard`,
+  so it answers on any CPU); `jobs.ts` `aggregatorBuild()` reads it once per binary mtime.
 - `xtask/src/cpu.rs`: the `--cpu` builds (table in README "CPU builds"), `cpu.txt`, the CPU
   flags a package needs.
 - `web/public/worker.js`: worker commands.
@@ -207,7 +209,11 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
     matters, expected), plus presets Quick, Standard and Full.
   - `web/app/lib/suite.ts`: `runSuite` sets up prerequisites (election, honest ballots, honest
     aggregate with `aggregateAttacks`), runs the selected tests and grades each one:
-    PASS = rejected, FAIL = accepted (a vulnerability), ERROR = could not run.
+    PASS = rejected, FAIL = accepted (a vulnerability), ERROR = could not run, N/A (`skipped`) = not
+    applicable to this election. The honest aggregate always has at least two groups
+    (`suiteGroupDepth`: groups of 2 up to 8 ballots, else one size below a single group), so the
+    group and merge tests apply from 3 ballots on; `g-dup-groups` copies the 3rd-lowest key over the
+    lowest, which puts the copies in two groups for any count ≥ 3.
   - `web/app/lib/verdict.ts`: the summary verdict lines. `lib/estimates.ts`: measured time/RAM
     per depth, used for every estimate. `lib/glossary.ts`: plain-language terms.
   - `web/app/lib/workers.ts`: `call()` (rejects on worker crash/termination), `fetchJson`, `step()`.
@@ -221,7 +227,8 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
       polls `/api/thermal` only while shown; geometry and the report's SVG in `lib/thermalChart.ts`),
       `ServerCard`, `ui.tsx`;
     - `ServerJobPanel.tsx` (`ServerJobBar`): while a server job runs, one status line in the
-      header, shown from every section. It has the pid, elapsed and time left, a **■ Stop**
+      header, shown from every section. It has the pid, the build, elapsed, expected time and progress
+      (`jobProgress` from the stage lines; the time limit only as a warning in its last 20 %), a **■ Stop**
       (kill) button and a "▸ Job details" toggle. The details are folded by default (the choice
       is remembered in localStorage) and contain:
       - the time limit with +10 min / No limit;
@@ -383,7 +390,8 @@ Always build and test with `--release`; recursion is unusably slow in debug.
     `{ ok, id, depth, ballots, status: queued|running|done|error|cancelled, stage, stages[{name, at}], log[{at, line}],
     pid?, limitMs, deadlineAt?, keepAlive, lastPolledAt, cancelReason?, elapsedMs, cpu, cpuTempC?, cpuTempAvgC?, cpuSensor?,
     cores?[{label, c}], critC?, thermalNote?, duty, paused?{since, tempC, stage}, stoppedMs, hardStops, runShare?,
-    tempSeries[{at, pkg, max}], guardUnavailable?, result?, error? }`
+    tempSeries[{at, pkg, max}], guardUnavailable?, build?{simd}, expectedMs, result?, error? }`
+    (`expectedMs`: estimate for its ballots and build; the job line shows it, not the time limit)
     (`log` = last 200 aggregator stderr lines). Every GET counts as "a page is watching".
   - `DELETE /api/aggregate/<jobId>` stops the job (SIGTERM, then SIGKILL after 5 s). Stopping a
     finished job answers 200 with its status.
@@ -427,14 +435,17 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   - **No rogue aggregation:** `jobs.ts` kills a job in each of these cases:
     - on DELETE, or on the page's beacon;
     - after 60 s without a status poll (crashed browser, sleeping laptop), unless `keepAlive`;
-    - at its time limit: max(10 min, 4 × `GENERIC_SLOWDOWN` × the expected time for its ballots,
-      from `lib/estimates.ts`), or `AGGREGATOR_TIME_LIMIT_S`;
+    - at its time limit: max(10 min, 4 × the expected time for its ballots and build, from
+      `lib/estimates.ts`; × `GENERIC_SLOWDOWN` while the build is unknown), or
+      `AGGREGATOR_TIME_LIMIT_S`; a user change (+10 min, No limit) is kept;
     - on SIGINT/SIGTERM/SIGHUP/exit of the Node server.
 
     A hard-killed server is covered by the aggregator's parent watchdog, and a paused aggregator
     (watchdog frozen) by the leftover check above. Each of these paths was verified by hand. The page's Cancel button also stops running server jobs.
   - `GET /api/info` returns the server's CPU model, cores, RAM, OS, Node, aggregator build time, git commit,
-    and `cpuTempC` / `thermalSensor` (null: no reading; `/api/thermal` says why).
+    `aggregatorBuild` (`{ simd, cpu }` or `{ error }`), and `cpuTempC` / `thermalSensor` (null: no reading;
+    `/api/thermal` says why). The page passes the build to `setAggregatorBuild` (`lib/estimates.ts`,
+    `BUILD_FACTOR`), so every estimate is for that build.
   - `result` is the aggregator's output: `{ ok, depth, turnout, groupDepth, parallel, merge, budgetGb,
     aggregateMs, buildMs, deriveMs, verifyMs, peakRssKb?, ram, verify, groups[{ statement, ballots,
     proofFile, proofBytes, proveMs, resumed }], merged?{ levels, mergeMs, deriveVerifyMs, verify }, build{ simd },
@@ -490,5 +501,5 @@ Always build and test with `--release`; recursion is unusably slow in debug.
     programs' own `cpu_guard` covers it).
 - The time estimates (`lib/estimates.ts`) are measured with the AVX2 build up to 64 ballots (2
   groups of 32 at once and one merge: 99 s, 16.7 GB peak) and extrapolated beyond; re-measure a
-  full 1,024-ballot run and update them. The server's time limit allows for the ~5.5× slower
-  generic build (`GENERIC_SLOWDOWN`).
+  full 1,024-ballot run and update them. `BUILD_FACTOR` scales them per build (AVX-512 0.7,
+  generic 5.5).

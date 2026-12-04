@@ -396,17 +396,27 @@ explained on hover) and an Auto / Light / Dark theme switch.
   - receipts: wrong vote, corrupted path, someone else's receipt.
 
   Presets: Quick (≈20 s), Standard, Full. The suite prepares its own small election (4
-  registered voters, 3 vote, groups of 2, so there are two groups and one merge). A test PASSES
-  when the attack is rejected; a FAIL would be a security bug.
+  registered voters, 3 vote, groups of 2, so there are two groups and one merge). On the Run-test
+  election it splits the honest aggregate into at least two groups too (e.g. 2 × 16 for 32
+  ballots), so the group and merge tests always apply; with fewer than 3 ballots they show
+  **N/A** (not applicable), which counts neither as passed nor as an error. A test PASSES when the
+  attack is rejected; a FAIL would be a security bug.
 - **Benchmarks:** browser proving on 1 vs N workers at any tree depth (rows of several depths
   are kept for comparison: proving hardly depends on the depth), and a group-size sweep (time,
   proof size and server memory of one group of 2–32 ballots, with charts).
 - **Reports:** downloads, run history and comparison.
 
-**Stopping server jobs.** While an aggregation runs, one line in the header shows its process id
-and time left, a **■ Stop** button and a folded **Job details** section. The section holds the
-time limit, the "keep running" choice, and the exact `kill <pid>` / `kill -9 <pid>` /
-`pkill -f target/release/aggregator` commands to copy into a terminal. The server also stops a
+**Aggregator build.** The server line at the top of every section names the aggregator's build
+(AVX2, AVX-512 or generic, from `aggregator --build-info`) and hints when the CPU could run a
+faster one; every estimate on the page is for that build. The job line, the step 3 result, the
+benchmark sweep and the reports (HTML, Excel, JSON) name it too.
+
+**Stopping server jobs.** While an aggregation runs, one line in the header shows its process id,
+the build, the time elapsed, the expected duration and the progress (`group 5/32 done`,
+merging, verifying), a **■ Stop** button and a folded **Job details** section. The section holds
+the time limit (a safety stop, not the expected time; the line warns only in its last 20 %), the
+"keep running" choice, and the exact `kill <pid>` / `kill -9 <pid>` /
+`pkill -f '/(release|bin)/aggregator'` commands to copy into a terminal. The server also stops a
 job by itself in these cases:
 - when the page is closed (unless "keep running" is ticked);
 - after 60 s without a status check;

@@ -14,7 +14,7 @@ import { ServerJobBar } from "./components/ServerJobPanel";
 import { ServerLine } from "./components/ServerCard";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { Spinner } from "./components/ui";
-import { DEFAULT_BUDGET_GB, MAX_TURNOUT, aggPlan, fmtEstimate, planText, runSeconds } from "./lib/estimates";
+import { DEFAULT_BUDGET_GB, MAX_TURNOUT, aggPlan, fmtEstimate, planText, runSeconds, setAggregatorBuild } from "./lib/estimates";
 import { buildReport, HISTORY_MAX, loadHistory, saveHistory, type Report } from "./lib/report";
 import {
   action, aggOptions, aggregate, beaconStopJobs, benchmark, cancel, checkReceipts, createElection, depthSweep, followAggregate, jobOptions, loadJob, log,
@@ -124,7 +124,13 @@ export default function Home() {
     setHistory(loadHistory());
     setPrefsLoaded(true);
     fetchJson("/api/info")
-      .then(({ body }) => (body.ok ? setServer(body) : setServerErr(body.error ?? "unknown error")))
+      .then(({ body }) => {
+        if (!body.ok) return setServerErr(body.error ?? "unknown error");
+        // Every estimate on the page is for this server's aggregator build.
+        const b = (body as ServerInfo).aggregatorBuild;
+        setAggregatorBuild(b && "simd" in b ? b.simd : null);
+        setServer(body);
+      })
       .catch((e) => setServerErr(errText(e)));
     // Depth bounds come from Rust (via wasm), so the GUI cannot drift from what the circuits support.
     const w = spawn();

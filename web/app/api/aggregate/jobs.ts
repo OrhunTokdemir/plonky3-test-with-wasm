@@ -26,12 +26,13 @@
 // stops a job: the guard just does nothing until readings come back. Every stop must be undone
 // before a kill (a SIGTERM to a stopped Unix process waits for SIGCONT).
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { aggSeconds, GENERIC_SLOWDOWN } from "../../lib/estimates";
+import { simdLabel, type AggregatorBuild } from "../../lib/types";
 import { DEFAULT_CPU, type CpuSettings } from "../../lib/types";
 import { ownerAlive, readTemps, reasonText, resume, resumeSync, setLowPriority, startTicks, stopStale, suspend, type ActiveRecord } from "./platform";
 
@@ -55,15 +56,45 @@ export type JobStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
 /** A job nobody has polled for this long is killed (unless `keepAlive`). */
 export const WATCH_TIMEOUT_MS = 60_000;
+/** Expected run time of a job for this build (null = unknown build: AVX2 figures), ms. */
+export function expectedMs(ballots: number, budgetGb?: number, parallel?: number | null, simd?: string | null): number {
+  return aggSeconds(ballots, budgetGb, parallel ?? null, simd ?? "avx2") * 1000;
+}
+
 /**
- * Default time limit: max(10 min, 4 x expected for the slowest build), or `AGGREGATOR_TIME_LIMIT_S` seconds if set.
- * The estimates are for the AVX2 build; the generic build is ~5.5x slower, so the limit allows for it
- * (a job that stops polling is still killed after 60 s, whatever the limit).
+ * Default time limit: max(10 min, 4 x expected), or `AGGREGATOR_TIME_LIMIT_S` seconds if set. The expected time
+ * is for the job's aggregator build; while the build is unknown (queued, or `--build-info` failed) the limit
+ * allows for the slowest build (generic, ~5.5x the AVX2 time). A job that stops polling is still killed after
+ * 60 s, whatever the limit.
  */
-export function defaultLimitMs(ballots: number, budgetGb?: number): number {
+export function defaultLimitMs(ballots: number, budgetGb?: number, parallel?: number | null, simd?: string | null): number {
   const env = Number(process.env.AGGREGATOR_TIME_LIMIT_S);
   if (Number.isFinite(env) && env > 0) return env * 1000;
-  return Math.max(10 * 60_000, 4 * GENERIC_SLOWDOWN * aggSeconds(ballots, budgetGb) * 1000);
+  const expected = simd ? expectedMs(ballots, budgetGb, parallel, simd) : GENERIC_SLOWDOWN * expectedMs(ballots, budgetGb, parallel, "avx2");
+  return Math.max(10 * 60_000, 4 * expected);
+}
+
+/** `aggregator --build-info` of the current binary, cached per modification time. */
+let buildCache: { mtimeMs: number; value: AggregatorBuild } | null = null;
+export async function aggregatorBuild(): Promise<AggregatorBuild> {
+  const st = await stat(BIN).catch(() => null);
+  if (!st) return { error: "aggregator binary not built" };
+  if (buildCache && buildCache.mtimeMs === st.mtimeMs) return buildCache.value;
+  const { LD_PRELOAD: _ld, DYLD_INSERT_LIBRARIES: _dyld, ...env } = process.env;
+  const value = await new Promise<AggregatorBuild>((resolve) => {
+    execFile(BIN, ["--build-info"], { timeout: 5000, env, cwd: REPO }, (err, stdout) => {
+      if (err) return resolve({ error: `--build-info failed (${err.message.split("\n")[0]}): an aggregator older than this page?` });
+      try {
+        const j = JSON.parse(stdout) as { simd?: unknown; cpu?: { avx2?: unknown; avx512?: unknown } };
+        if (typeof j.simd !== "string") throw new Error("no simd");
+        resolve({ simd: j.simd, cpu: { avx2: j.cpu?.avx2 === true, avx512: j.cpu?.avx512 === true } });
+      } catch {
+        resolve({ error: "unreadable --build-info output" });
+      }
+    });
+  });
+  buildCache = { mtimeMs: st.mtimeMs, value };
+  return value;
 }
 export type Job = {
   id: string;
@@ -85,6 +116,15 @@ export type Job = {
   pid?: number;
   /** Time limit in ms from the start of the run; null = no limit. */
   limitMs: number | null;
+  /** The limit is still the default (recomputed for the build at the start); false once the user changed it. */
+  limitAuto: boolean;
+  /** Groups proven at once, as requested (null = as many as the budget allows). */
+  parallel: number | null;
+  budgetGb?: number;
+  /** Vector code of the aggregator that runs it (`--build-info`), once started. */
+  build?: { simd: string } | null;
+  /** Expected run time for its ballots and build (lib/estimates.ts), ms; the guard's stopped time comes on top. */
+  expectedMs: number;
   /** Absolute deadline (ms since epoch) once running; null = no limit. */
   deadlineAt?: number | null;
   /** Keep running when no page watches it (detached). */
@@ -144,14 +184,15 @@ store.guards ??= new Map();
  * that earlier job is used, so its finished groups are reused (the aggregator re-verifies them
  * and ignores any that do not match these ballots).
  */
-export function startJob(body: string, depth: number, ballots: number, keepAlive = false, resumeOf?: string, budgetGb?: number, cpu: CpuSettings = DEFAULT_CPU, guardUnavailable?: string): Job {
+export function startJob(body: string, depth: number, ballots: number, keepAlive = false, resumeOf?: string, budgetGb?: number, cpu: CpuSettings = DEFAULT_CPU, guardUnavailable?: string, parallel: number | null = null): Job {
   ensureSafety();
   const now = Date.now();
   const id = randomUUID();
   const checkpointOf = resumeOf && ID_RE.test(resumeOf) ? resumeOf : id;
   const job: Job = {
     id, depth, ballots, status: "queued", stage: "queued", stages: [], log: [], createdAt: now,
-    limitMs: defaultLimitMs(ballots, budgetGb), keepAlive, lastPolledAt: now, checkpointOf,
+    limitMs: defaultLimitMs(ballots, budgetGb, parallel), limitAuto: true, parallel, budgetGb,
+    expectedMs: expectedMs(ballots, budgetGb, parallel), keepAlive, lastPolledAt: now, checkpointOf,
     cpu: { ...cpu }, duty: 1, stoppedMs: 0, hardStops: 0, tempSeries: [], guardUnavailable,
   };
   const withCheckpoint = body.replace(/\}\s*$/, `,"checkpointDir":${JSON.stringify(`proofs/work/checkpoints/${checkpointOf}`)}}`);
@@ -242,6 +283,7 @@ export async function updateJob(id: string, change: JobChange): Promise<{ job: J
       say(change.lowPriority ? "running at low priority now" : "running at normal priority now");
     }
   }
+  if (change.noLimit || change.extendMinutes) job.limitAuto = false;
   if (change.noLimit) {
     job.limitMs = null;
     job.deadlineAt = null;
@@ -554,7 +596,24 @@ async function pump() {
   }
 }
 
-function run(job: Job, body: string): Promise<void> {
+/** Learn the build first: it sets the expected time and (unless changed by the user) the time limit. */
+async function run(job: Job, body: string): Promise<void> {
+  if (existsSync(BIN)) {
+    const b = await aggregatorBuild();
+    if ("simd" in b) {
+      job.build = { simd: b.simd };
+      job.expectedMs = expectedMs(job.ballots, job.budgetGb, job.parallel, b.simd);
+      if (job.limitAuto && job.limitMs !== null) job.limitMs = defaultLimitMs(job.ballots, job.budgetGb, job.parallel, b.simd);
+      job.log.push({ at: Date.now(), line: `server: aggregator build: ${simdLabel(b.simd)}` });
+    } else {
+      job.build = null;
+      job.log.push({ at: Date.now(), line: `server: aggregator build unknown: ${b.error}` });
+    }
+  }
+  return runChild(job, body);
+}
+
+function runChild(job: Job, body: string): Promise<void> {
   if (!existsSync(BIN)) {
     job.status = "error";
     job.error = `native aggregator not built: run \`npm run aggregator\` (expected ${BIN})`;

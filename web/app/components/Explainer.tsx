@@ -35,7 +35,7 @@ export function Explainer({ children, proves, where, time }: { children: ReactNo
 }
 
 /** PASS / FAIL style status: always a word plus an icon, never color alone. */
-export function Status({ kind, children }: { kind: "pass" | "fail" | "error" | "running" | "idle"; children?: ReactNode }) {
-  const text = { pass: "PASS ✓", fail: "FAIL ✗", error: "ERROR", running: "running…", idle: "not run" }[kind];
+export function Status({ kind, children }: { kind: "pass" | "fail" | "error" | "na" | "running" | "idle"; children?: ReactNode }) {
+  const text = { pass: "PASS ✓", fail: "FAIL ✗", error: "ERROR", na: "N/A –", running: "running…", idle: "not run" }[kind];
   return <span className={`status status-${kind}`}>{children ?? text}</span>;
 }

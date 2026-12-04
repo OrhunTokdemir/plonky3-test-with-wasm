@@ -124,7 +124,7 @@ export function AggregateStep({ st, agg, cores, onAggregate, onResume, onRestart
             rows={[
               ["Independent verification", `${r.verify} (group key derived in ${fmtMs(r.deriveMs)}, ${groups.length || 1} group proof(s) verified in ${fmtMs(r.verifyMs)})`],
               ...(r.merged ? [["Merge tree", `${r.merged.verify} (${r.merged.levels.length} level(s); keys rebuilt and every merged proof checked in ${fmtMs(r.merged.deriveVerifyMs)})`] as [string, string]] : []),
-              ["Aggregator build", r.build ? simdText(r.build.simd) : undefined],
+              ["Aggregator build", r.build ? simdText(r.build.simd) : a?.build ? simdText(a.build.simd) : undefined],
               ["Memory budget", r.budgetGb != null ? `${r.budgetGb} GB${r.budgetRequestedGb && r.budgetRequestedGb > r.budgetGb ? ` (asked for ${r.budgetRequestedGb} GB, but only ${r.freeMemGb?.toFixed(1)} GB was free on the server)` : ""}, ${groups.length || 1} group(s), ${r.parallel ?? 1} at once` : undefined],
               ["CPU protection", cpuProtectionText(a)],
               ["Server peak memory", r.peakRssKb ? `${fmtBytes(r.peakRssKb * 1024)}${r.ram ? ` (prove ${kb(r.ram.proveKb)}, merge ${kb(r.ram.mergeKb)}, derive ${kb(r.ram.deriveKb)}, verify ${kb(r.ram.verifyKb)}, merge verify ${kb(r.ram.mergeVerifyKb)})` : ""}` : "–"],

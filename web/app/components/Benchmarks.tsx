@@ -4,7 +4,7 @@ import { useState } from "react";
 import { GROUP_RAM_GB, MAX_GROUP_DEPTH, aggPlan, fmtEstimate, proveSeconds } from "../lib/estimates";
 import { BENCH_BALLOTS, DEPTH_COMPARE } from "../lib/stages";
 import { fmtBytes, fmtMs } from "../lib/format";
-import type { BenchRow, SweepRow } from "../lib/types";
+import { simdLabel, type BenchRow, type SweepRow } from "../lib/types";
 import { Explainer, Status } from "./Explainer";
 
 /** One horizontal single-series bar chart (title names the measure; values at the bar tips). */
@@ -173,6 +173,7 @@ export function Benchmarks({ bench, sweep, busy, cores, range, onWorkers, onDept
                 <thead>
                   <tr>
                     <th className="num">group size</th>
+                    <th>build</th>
                     <th className="num">proving (browser)</th>
                     <th className="num">aggregate</th>
                     <th className="num">derive key</th>
@@ -190,6 +191,7 @@ export function Benchmarks({ bench, sweep, busy, cores, range, onWorkers, onDept
                   {sweep.map((r) => (
                     <tr key={r.depth}>
                       <td className="num">{r.voters}</td>
+                      <td>{r.simd ? simdLabel(r.simd) : "–"}</td>
                       <td className="num">{fmtMs(r.proveWallMs)}</td>
                       <td className="num">{fmtMs(r.aggregateMs)}</td>
                       <td className="num">{fmtMs(r.deriveMs)}</td>

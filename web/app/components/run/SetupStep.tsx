@@ -1,8 +1,8 @@
 "use client";
 
-import { DEFAULT_BUDGET_GB, MAX_TURNOUT, RUN_PRESETS, aggPlan, fmtEstimate, planText, runSeconds } from "../../lib/estimates";
+import { DEFAULT_BUDGET_GB, MAX_TURNOUT, RUN_PRESETS, aggPlan, aggregatorBuildForEstimates, fmtEstimate, planText, runSeconds } from "../../lib/estimates";
 import { fmtMs, hexDigest } from "../../lib/format";
-import { CPU_LIMITS, CPU_PROFILES, DEFAULT_CPU, cpuProfile, cpuSummary, type AppState, type CpuProfile, type CpuSettings } from "../../lib/types";
+import { CPU_LIMITS, CPU_PROFILES, DEFAULT_CPU, cpuProfile, cpuSummary, simdLabel, type AppState, type CpuProfile, type CpuSettings } from "../../lib/types";
 import { Explainer } from "../Explainer";
 import { Term } from "../Term";
 import { CopyButton, KV } from "../ui";
@@ -114,7 +114,8 @@ export function SetupStep({ st, depth, setDepth, turnout, setTurnout, agg, setAg
         />
       </details>
       <p className="summary-line">
-        Plan: {turnout.toLocaleString("en")} ballots → {planText(plan)} · {fmtEstimate(total)} in total · peak ≈{plan.ramGb.toFixed(1)} GB server memory ·{" "}
+        Plan: {turnout.toLocaleString("en")} ballots → {planText(plan)} · {fmtEstimate(total)} in total
+        {aggregatorBuildForEstimates() && ` (${simdLabel(aggregatorBuildForEstimates())} build)`} · peak ≈{plan.ramGb.toFixed(1)} GB server memory ·{" "}
         {cpuSummary(agg.cpu)}
       </p>
       {serverFreeGb != null && serverFreeGb < plan.ramGb + 0.5 && (

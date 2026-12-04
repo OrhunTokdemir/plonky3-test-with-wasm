@@ -16,6 +16,25 @@ pub const fn simd_level() -> &'static str {
     }
 }
 
+/// What this CPU supports: `(avx2, avx512)` (both false off x86-64).
+pub fn cpu_has() -> (bool, bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        (std::arch::is_x86_feature_detected!("avx2"), std::arch::is_x86_feature_detected!("avx512f"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (false, false)
+    }
+}
+
+/// `{"simd":"avx2","cpu":{"avx2":true,"avx512":true}}`: the build and what this CPU supports, as
+/// printed by `aggregator --build-info` (works even where the build cannot run).
+pub fn build_info_json() -> String {
+    let (avx2, avx512) = cpu_has();
+    format!(r#"{{"simd":"{}","cpu":{{"avx2":{avx2},"avx512":{avx512}}}}}"#, simd_level())
+}
+
 /// Exit with a clear message if this binary needs CPU features the machine does not have.
 /// Call it first in `main`.
 pub fn cpu_guard() {

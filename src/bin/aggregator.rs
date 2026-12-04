@@ -277,6 +277,12 @@ fn watch_parent() {
 fn watch_parent() {}
 
 fn main() {
+    // `--build-info`: which vector code this build uses and what the CPU supports (read by the web
+    // server for its status line). Before cpu_guard, so it answers on any CPU.
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        println!("{}", voter_stark::cpu::build_info_json());
+        return;
+    }
     voter_stark::cpu::cpu_guard();
     watch_parent();
     let response = run().unwrap_or_else(|error| Response {

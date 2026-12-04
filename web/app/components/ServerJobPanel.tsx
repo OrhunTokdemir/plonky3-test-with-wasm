@@ -2,11 +2,13 @@
 
 import { useEffect, useState } from "react";
 import { clock, fmtMs } from "../lib/format";
-import { CPU_LIMITS, cpuError, type CpuSettings, type JobState } from "../lib/types";
+import { fmtEstimate } from "../lib/estimates";
+import { CPU_LIMITS, cpuError, simdLabel, type CpuSettings, type JobState } from "../lib/types";
 import { useConfirm } from "./ConfirmDialog";
 import { CopyButton, Spinner, useTicker } from "./ui";
 
-const BIN_PATTERN = "target/release/aggregator";
+/** Matches every build's aggregator: target/release, target/<cpu>/release and a package's bin/. */
+const BIN_PATTERN = "'/(release|bin)/aggregator'";
 const OPEN_KEY = "voter-stark-jobbar-open";
 
 /**
@@ -55,6 +57,9 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
   // While paused the server holds the deadline still and moves it on resume.
   const left = job.deadlineAt ? Math.max(0, job.deadlineAt - (paused ? paused.since : now)) : null;
   const nearLimit = !!job.limitMs && left !== null && left < job.limitMs * 0.2;
+  // Expected run time for its ballots and build, plus what the thermal guard stopped it (not the time limit).
+  const expected = job.expectedMs ? job.expectedMs + (job.stoppedMs ?? 0) : null;
+  const progress = jobProgress(job.stages ?? []);
   const pid = job.pid;
   const commands: [string, string][] = pid
     ? [
@@ -74,10 +79,20 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
         <span className="job-bar-text">
           <Spinner /> {label ? <span className="job-bar-label">Running: {label} · </span> : null}server job <span className="mono">{job.jobId.slice(0, 8)}</span>
           {" · "}
-          {job.status === "queued" ? "queued" : <>pid <b className="mono">{pid ?? "–"}</b> · {fmtMs(elapsed)}</>}
+          {job.status === "queued" ? (
+            "queued"
+          ) : (
+            <>
+              pid <b className="mono">{pid ?? "–"}</b>
+              {job.build && <> · <b>{simdLabel(job.build.simd)}</b></>} · {fmtMs(elapsed)} elapsed
+              {expected !== null && (elapsed > expected
+                ? <span className="muted"> · taking longer than expected ({fmtEstimate(expected / 1000)})</span>
+                : <> · expected {fmtEstimate(expected / 1000)}</>)}
+              {progress && <> · {progress}</>}
+            </>
+          )}
           {job.status === "running" && <CpuText job={job} now={now} />}
-          {left !== null && !paused && <span className={nearLimit ? "warn-text" : "muted"}> · {fmtMs(left)} left</span>}
-          {job.limitMs === null && <span className="muted"> · no time limit</span>}
+          {nearLimit && !paused && <span className="warn-text"> · ⚠ time limit: stops in {fmtMs(left ?? 0)}</span>}
           {stopping && <span className="warn-text"> · {stopping}</span>}
         </span>
         <span className="spacer" />
@@ -119,8 +134,8 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
               {job.limitMs === null || job.deadlineAt === null
                 ? "none: it runs until it finishes or you stop it"
                 : job.deadlineAt
-                  ? <>stops at {clock(job.deadlineAt).slice(0, 8)} ({fmtMs(left ?? 0)} left of {fmtMs(job.limitMs!)}){nearLimit && " · a slow computer may need more time"}</>
-                  : <>{fmtMs(job.limitMs ?? 0)} once it starts</>}
+                  ? <>a safety stop, not the expected time: stops it at {clock(job.deadlineAt).slice(0, 8)} if it still runs ({fmtMs(left ?? 0)} from now, {fmtMs(job.limitMs!)} in all){nearLimit && " · a slow computer may need more time"}</>
+                  : <>a safety stop, not the expected time: {fmtMs(job.limitMs ?? 0)} once it starts</>}
             </span>
             <button className="btn small" onClick={() => onExtend(10)}>+10 min</button>
             <button className="btn small" onClick={onNoLimit} disabled={job.limitMs === null}>No limit</button>
@@ -161,6 +176,38 @@ function Commands({ rows }: { rows: [string, string][] }) {
       ))}
     </div>
   );
+}
+
+/**
+ * Where the aggregator is, from its stage lines: "5/32 groups done" (proven or taken from a checkpoint; from the
+ * plan line on, so "0/1 groups done" while the only group is proven), "merging (level 2)", "verifying", "saving";
+ * null before the plan line.
+ */
+export function jobProgress(stages: { name: string }[]): string | null {
+  let done = 0;
+  let of = 0;
+  let tail: string | null = null;
+  for (const { name } of stages) {
+    const plan = /^aggregating \d+ ballots.*?: (\d+) group\(s\)/.exec(name);
+    if (plan) {
+      of = Number(plan[1]);
+      continue;
+    }
+    const g = /^group (\d+)\/(\d+) (proven|taken)/.exec(name);
+    if (g) {
+      done++;
+      of = Number(g[2]);
+      tail = null;
+      continue;
+    }
+    const m = /^merge level (\d+)/.exec(name);
+    if (m) tail = `merging (level ${m[1]})`;
+    else if (/^(deriving|verifying)/.test(name)) tail = "verifying";
+    else if (/^trying forged/.test(name)) tail = "trying forged aggregates";
+    else if (/^saving/.test(name)) tail = "saving";
+  }
+  if (tail) return tail;
+  return of ? `${done}/${of} group${of === 1 ? "" : "s"} done` : null;
 }
 
 /** " · CPU 84 °C · running 70% (target 85 °C)", " · CPU – (no reading)", " · ⏸ Stopped: CPU at the 95 °C upper limit". */
