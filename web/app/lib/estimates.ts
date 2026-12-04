@@ -1,4 +1,6 @@
-// Rough time and memory estimates, from measurements on an 8-core laptop (i7-1165G7, 32 GB).
+// Rough time and memory estimates, from measurements on an 8-core laptop (i7-1165G7, 32 GB) with the
+// standard AVX2 build (x86-64-v3, .cargo/config.toml). The AVX-512 build is about 1.4x faster, the
+// generic build (`--cpu generic`) about 5.5x slower (GENERIC_SLOWDOWN; the server's time limit allows for it).
 // Shown before a run so nobody starts a multi-hour, many-GB job by accident. Used by the page
 // and by the server's job runner (api/aggregate/jobs.ts) for default time limits.
 //
@@ -18,14 +20,16 @@ export const GROUP_RAM_GB: Record<number, number> = { 1: 0.6, 2: 1.2, 3: 2.3, 4:
 export const MERGE_RAM_GB = 2.4;
 const RAM_HEADROOM_GB = 0.5;
 
-/** Building and committing the group circuit (also what an independent verifier pays to derive its key), s. Depth 5: 75 s measured. */
-export const GROUP_BUILD_SECONDS: Record<number, number> = { 1: 5, 2: 10, 3: 20, 4: 40, 5: 75 };
-/** Proving one group (single-threaded), s. Depth 1: 18 s; depth 5: 290–320 s alone, 335–343 s with two at once (measured; the slower figure is used). */
-export const GROUP_PROVE_SECONDS: Record<number, number> = { 1: 18, 2: 35, 3: 70, 4: 150, 5: 340 };
-/** One 2→1 merge (build on first use of a shape, prove, verify), s; 58–62 s measured. */
-export const MERGE_SECONDS = 62;
-/** Checking one merged proof in an independent verifier (key rebuilt per shape), s. */
-export const MERGE_VERIFY_SECONDS = 10;
+/** Building and committing the group circuit (also what an independent verifier pays to derive its key), s. AVX2, measured: 0.8 / 1.5 / 3 / 6.3 / 13 s. */
+export const GROUP_BUILD_SECONDS: Record<number, number> = { 1: 1, 2: 2, 3: 3, 4: 7, 5: 13 };
+/** Proving one group (single-threaded), s. AVX2, measured: 3 / 6 / 13 / 24 s; depth 5: 50 s alone, 54–55 s with two at once (the slower figure is used). */
+export const GROUP_PROVE_SECONDS: Record<number, number> = { 1: 3, 2: 6, 3: 13, 4: 25, 5: 55 };
+/** One 2→1 merge (build on first use of a shape, prove, verify), s; ≈12 s measured (AVX2). */
+export const MERGE_SECONDS = 15;
+/** Checking one merged proof in an independent verifier (key rebuilt per shape), s; 1.8 s measured. */
+export const MERGE_VERIFY_SECONDS = 3;
+/** How much slower the generic build (`--cpu generic`, no vector code) is than the AVX2 build: 5.4–5.5x measured. */
+export const GENERIC_SLOWDOWN = 6;
 /** One ballot proof in one browser worker, seconds. */
 export const PROVE_SECONDS = 1.1;
 
@@ -52,8 +56,9 @@ export type AggPlan = {
 /**
  * What the aggregator will do for `turnout` ballots under `budgetGb`: mirrors
  * `options_for_budget` and `Plan::new` in src/election.rs. `merge: false` forces separate group proofs.
+ * `groupsAtOnce` (the request's `parallel`) proves fewer groups at once than the budget allows: cooler, slower.
  */
-export function aggPlan(turnout: number, budgetGb = DEFAULT_BUDGET_GB, cores = 8, merge = true): AggPlan {
+export function aggPlan(turnout: number, budgetGb = DEFAULT_BUDGET_GB, cores = 8, merge = true, groupsAtOnce: number | null = null): AggPlan {
   const n = Math.max(1, Math.min(turnout, MAX_TURNOUT));
   const room = budgetGb - RAM_HEADROOM_GB;
   let maxGd = 1;
@@ -65,7 +70,8 @@ export function aggPlan(turnout: number, budgetGb = DEFAULT_BUDGET_GB, cores = 8
   }
   const groupDepth = Math.min(groupDepthFor(n), maxGd);
   const groups = Math.ceil(n / 2 ** groupDepth);
-  const parallel = Math.max(1, Math.min(Math.floor(room / GROUP_RAM_GB[groupDepth]), Math.max(1, cores), groups));
+  const most = Math.max(1, Math.min(Math.floor(room / GROUP_RAM_GB[groupDepth]), Math.max(1, cores), groups));
+  const parallel = groupsAtOnce ? Math.max(1, Math.min(groupsAtOnce, most)) : most;
   const doMerge = merge && MERGE_RAM_GB <= room && groups > 1;
   const mergeLevels = doMerge ? Math.ceil(Math.log2(groups)) : 0;
   const build = GROUP_BUILD_SECONDS[groupDepth];
@@ -80,15 +86,15 @@ export function aggPlan(turnout: number, budgetGb = DEFAULT_BUDGET_GB, cores = 8
 }
 
 /** Server aggregation job for `turnout` ballots, end to end, s. */
-export const aggSeconds = (turnout: number, budgetGb = DEFAULT_BUDGET_GB) => aggPlan(turnout, budgetGb).seconds;
+export const aggSeconds = (turnout: number, budgetGb = DEFAULT_BUDGET_GB, groupsAtOnce: number | null = null) => aggPlan(turnout, budgetGb, 8, true, groupsAtOnce).seconds;
 
 export function proveSeconds(ballots: number, workers: number): number {
   return Math.ceil(ballots / Math.max(1, workers)) * PROVE_SECONDS + 1;
 }
 
 /** Whole guided run: setup + prove all + aggregate + receipts. */
-export function runSeconds(turnout: number, workers: number, budgetGb = DEFAULT_BUDGET_GB): number {
-  return 1 + proveSeconds(turnout, workers) + aggSeconds(turnout, budgetGb) + 1;
+export function runSeconds(turnout: number, workers: number, budgetGb = DEFAULT_BUDGET_GB, groupsAtOnce: number | null = null): number {
+  return 1 + proveSeconds(turnout, workers) + aggSeconds(turnout, budgetGb, groupsAtOnce) + 1;
 }
 
 /** "32 groups of 32 · 2 at once · merge 32→16→8→4→2→1" */
@@ -118,5 +124,5 @@ export const RUN_PRESETS: Preset[] = [
   { id: "standard", label: "Standard", depth: 3, turnout: 8, note: "8 voters: the usual benchmark" },
   { id: "group", label: "One full group", depth: 5, turnout: 32, note: "32 voters: the largest single group" },
   { id: "groups", label: "Several groups", depth: 10, turnout: 128, note: "1024 registered, 128 vote: 4 groups, merged" },
-  { id: "max", label: "Maximum", depth: 10, turnout: 1024, note: "1024 voters, all vote: 32 groups, hours" },
+  { id: "max", label: "Maximum", depth: 10, turnout: 1024, note: "1024 voters, all vote: 32 groups, ≈30 min" },
 ];

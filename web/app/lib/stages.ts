@@ -20,7 +20,17 @@ export const MAX_POLL_RETRIES = 10;
 // Server jobs this page is watching, so they can be stopped (Stop button, Cancel, page close).
 
 /** Sent with every new job: "keep running if I close this page", and the CPU protection settings. */
-export const jobOptions: { keepAlive: boolean; cpu: CpuSettings } = { keepAlive: false, cpu: { ...DEFAULT_CPU } };
+/**
+ * Options every server job of this page gets. `parallel` = groups proven at once (null: the
+ * aggregator decides from the memory budget). `confirmNoSensor` asks the user whether to start
+ * although the thermal guard is on and the temperature cannot be read (set by the page).
+ */
+export const jobOptions: {
+  keepAlive: boolean; cpu: CpuSettings; parallel: number | null;
+  confirmNoSensor?: (why: string) => Promise<boolean>;
+} = { keepAlive: false, cpu: { ...DEFAULT_CPU }, parallel: null };
+/** The user already chose "start anyway" for this reason during this page session: do not ask again. */
+let noSensorAccepted: string | null = null;
 const activeJobs = new Map<string, JobState>();
 const jobListeners = new Set<() => void>();
 const jobsChanged = () => jobListeners.forEach((f) => f());
@@ -37,13 +47,49 @@ export async function stopJob(jobId: string): Promise<string> {
   return body.ok ? `stop requested (pid ${body.pid ?? "–"}, status ${body.status})` : `HTTP ${status}: ${body.error}`;
 }
 
-/** Extend or remove a job's time limit, change keep-alive, or switch its thermal guard (off = resume now). */
-export async function updateServerJob(jobId: string, change: { extendMinutes?: number; noLimit?: boolean; keepAlive?: boolean; thermalGuard?: boolean }) {
+export type ServerJobChange = {
+  extendMinutes?: number; noLimit?: boolean; keepAlive?: boolean;
+  thermalGuard?: boolean; lowerC?: number; upperC?: number; lowPriority?: boolean;
+};
+
+/**
+ * Change a running job: time limit, keep-alive, thermal guard and its limits, priority. Returns the
+ * server's note when a change could not be applied (e.g. priority cannot be raised again).
+ */
+export async function updateServerJob(jobId: string, change: ServerJobChange): Promise<string | undefined> {
   const { status, body } = await fetchJson(`/api/aggregate/${jobId}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(change) });
   if (!body.ok) throw new Error(`HTTP ${status}: ${body.error}`);
   const job = activeJobs.get(jobId);
-  if (job) Object.assign(job, { limitMs: body.limitMs, deadlineAt: body.deadlineAt, keepAlive: body.keepAlive, cpu: body.cpu, paused: body.paused });
+  if (job && body.cpu) Object.assign(job, { limitMs: body.limitMs, deadlineAt: body.deadlineAt, keepAlive: body.keepAlive, cpu: body.cpu, paused: body.paused });
   jobsChanged();
+  return body.note;
+}
+
+/**
+ * Before a job starts: read the CPU temperature now. With the thermal guard on and no reading, ask
+ * the user whether to start anyway (once per page session and reason). Returns the reason to record
+ * with the job ("thermal guard unavailable"), or throws CancelledError when the user says no.
+ */
+async function checkSensorBeforeStart(S: Session, stage: Stage): Promise<string | undefined> {
+  let why: string;
+  try {
+    const { body } = await fetchJson("/api/thermal");
+    if (body.ok) return undefined;
+    why = String(body.text ?? body.reason ?? "unknown reason");
+  } catch (e) {
+    why = `the temperature check failed: ${errText(e)}`;
+  }
+  if (!jobOptions.cpu.thermalGuard) {
+    log(S, stage, `CPU temperature not readable (${why}): the temperature chart stays empty`);
+    return undefined;
+  }
+  if (noSensorAccepted !== why) {
+    const go = jobOptions.confirmNoSensor ? await jobOptions.confirmNoSensor(why) : true;
+    if (!go) throw new CancelledError("not started: the CPU temperature cannot be read");
+    noSensorAccepted = why;
+  }
+  log(S, stage, `thermal guard unavailable (${why}): starting anyway, watch the temperature yourself`, "warn");
+  return why;
 }
 
 /** Page is closing: ask the server to stop every job that is not kept alive. */
@@ -109,7 +155,8 @@ export async function action<T>(S: Session, label: string, stage: Stage, fn: () 
   try {
     return await fn();
   } catch (e) {
-    if (e instanceof CancelledError) log(S, stage, `${label}: cancelled`, "warn");
+    // A stop the user asked for (Cancel, ■ Stop) is not a failure: a warning line, no error.
+    if (e instanceof CancelledError) log(S, stage, `${label}: ${e.message}`, "warn");
     else log(S, stage, `${label} failed: ${errText(e)}`, "error");
     for (const a of S.state.attacks) if (a.rejected === null && !a.result.startsWith("could not run")) a.result = `could not run: ${errText(e)}`;
     return undefined;
@@ -122,7 +169,7 @@ export async function action<T>(S: Session, label: string, stage: Stage, fn: () 
 
 export function cancel(S: Session) {
   S.cancelled = true;
-  for (const w of [...S.workers]) if (w !== S.coord) terminate(w, "cancelled by user");
+  for (const w of [...S.workers]) if (w !== S.coord) terminate(w, "stopped by you");
   const jobs = runningJobs();
   log(S, "setup", `cancel requested: browser workers stopped${jobs.length ? `; stopping ${jobs.length} server job(s)` : ""}`, "warn");
   for (const j of jobs) stopJob(j.jobId).then((m) => log(S, "server", `job ${j.jobId.slice(0, 8)}: ${m}`, "warn")).catch((e) => log(S, "server", `could not stop job ${j.jobId}: ${errText(e)}`, "error"));
@@ -592,7 +639,9 @@ type Batch = ReturnType<typeof batchFromData>;
 
 async function submitJob(S: Session, stage: Stage, body: Record<string, unknown>): Promise<{ ok: true; jobId: string } | { ok: false; status: number; error: string }> {
   const ballots = (body.ballots as { proof: Uint8Array }[]).map((b) => ({ ...b, proof: base64(b.proof) }));
-  const text = JSON.stringify({ ...body, ballots, keepAlive: jobOptions.keepAlive, cpu: jobOptions.cpu });
+  const guardUnavailable = await checkSensorBeforeStart(S, stage);
+  const parallel = body.parallel ?? jobOptions.parallel ?? undefined;
+  const text = JSON.stringify({ ...body, ballots, keepAlive: jobOptions.keepAlive, cpu: jobOptions.cpu, parallel, guardUnavailable });
   log(S, stage, `uploading ${(body.ballots as unknown[]).length} ballots (${(text.length / 1024 / 1024).toFixed(1)} MiB) to /api/aggregate`);
   const { status, body: out } = await step("start aggregation job", () => fetchJson("/api/aggregate", { method: "POST", headers: { "content-type": "application/json" }, body: text }));
   if (!out.ok) return { ok: false, status, error: out.error };
@@ -639,7 +688,9 @@ async function pollLoop(S: Session, job: JobState, stage: Stage): Promise<any> {
     Object.assign(job, {
       status: body.status, stage: body.stage, stages: body.stages ?? [], createdAt: body.createdAt, startedAt: body.startedAt, finishedAt: body.finishedAt,
       elapsedMs: body.elapsedMs, error: body.error, pid: body.pid, limitMs: body.limitMs, deadlineAt: body.deadlineAt, keepAlive: body.keepAlive,
-      cpu: body.cpu, cpuTempC: body.cpuTempC, cpuSensor: body.cpuSensor, paused: body.paused ?? null, pausedMs: body.pausedMs, pauses: body.pauses,
+      cpu: body.cpu, cpuTempC: body.cpuTempC, cpuTempAvgC: body.cpuTempAvgC, cpuSensor: body.cpuSensor, cores: body.cores, critC: body.critC,
+      thermalNote: body.thermalNote, duty: body.duty, paused: body.paused ?? null, stoppedMs: body.stoppedMs, hardStops: body.hardStops,
+      runShare: body.runShare, tempSeries: body.tempSeries, guardUnavailable: body.guardUnavailable,
     });
     jobsChanged();
     // Stream the aggregator's stderr lines into the console (entries are append-only, capped).

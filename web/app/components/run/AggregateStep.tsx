@@ -57,7 +57,7 @@ export function StageTable({ job }: { job: JobState }) {
 
 export function AggregateStep({ st, agg, cores, onAggregate, onResume, onRestart, busy }: {
   st: AppState;
-  agg: { budgetGb: number; merge: boolean };
+  agg: { budgetGb: number; merge: boolean; parallel?: number | null };
   cores: number;
   onAggregate: () => void;
   onResume: () => void;
@@ -68,7 +68,7 @@ export function AggregateStep({ st, agg, cores, onAggregate, onResume, onRestart
   const a = st.agg;
   const r = a?.result;
   const turnout = e?.participants.length ?? r?.turnout ?? r?.receipts.length ?? 1;
-  const plan = aggPlan(turnout, agg.budgetGb, cores, agg.merge);
+  const plan = aggPlan(turnout, agg.budgetGb, cores, agg.merge, agg.parallel ?? null);
   const parts = r ? statementParts(r.statement) : undefined;
   const tally = parts?.tally.slice(0, NUM_CANDIDATES);
   const accepted = e ? Object.values(st.ballots.rows).filter((x) => x.result === "Ok(())").length : undefined;
@@ -124,8 +124,9 @@ export function AggregateStep({ st, agg, cores, onAggregate, onResume, onRestart
             rows={[
               ["Independent verification", `${r.verify} (group key derived in ${fmtMs(r.deriveMs)}, ${groups.length || 1} group proof(s) verified in ${fmtMs(r.verifyMs)})`],
               ...(r.merged ? [["Merge tree", `${r.merged.verify} (${r.merged.levels.length} level(s); keys rebuilt and every merged proof checked in ${fmtMs(r.merged.deriveVerifyMs)})`] as [string, string]] : []),
+              ["Aggregator build", r.build ? simdText(r.build.simd) : undefined],
               ["Memory budget", r.budgetGb != null ? `${r.budgetGb} GB${r.budgetRequestedGb && r.budgetRequestedGb > r.budgetGb ? ` (asked for ${r.budgetRequestedGb} GB, but only ${r.freeMemGb?.toFixed(1)} GB was free on the server)` : ""}, ${groups.length || 1} group(s), ${r.parallel ?? 1} at once` : undefined],
-              ["CPU protection", cpuProtectionText(a.cpu, a.pauses, a.pausedMs, a.cpuSensor)],
+              ["CPU protection", cpuProtectionText(a)],
               ["Server peak memory", r.peakRssKb ? `${fmtBytes(r.peakRssKb * 1024)}${r.ram ? ` (prove ${kb(r.ram.proveKb)}, merge ${kb(r.ram.mergeKb)}, derive ${kb(r.ram.deriveKb)}, verify ${kb(r.ram.verifyKb)}, merge verify ${kb(r.ram.mergeVerifyKb)})` : ""}` : "–"],
               [
                 "Ballot count in the proof",
@@ -216,3 +217,8 @@ export function AggregateStep({ st, agg, cores, onAggregate, onResume, onRestart
 }
 
 const kb = (x?: number) => (x ? fmtBytes(x * 1024) : "–");
+
+/** "AVX-512 (vectorized field arithmetic)", … */
+export function simdText(simd: string): string {
+  return simd === "avx512" ? "AVX-512 (vectorized field arithmetic)" : simd === "avx2" ? "AVX2 (vectorized field arithmetic)" : "generic x86-64 (no vector code)";
+}

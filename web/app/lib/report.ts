@@ -8,19 +8,27 @@ import type { SuiteState } from "./suite";
 import { TESTS } from "./tests";
 import { NUM_CANDIDATES, statementParts, type AggRam, type AppState, type AttackStage, type BenchRow, type CpuSettings, type ServerInfo, type SweepRow, type TestStatus } from "./types";
 
-/** "paused 3× for cooling, 4 min in all · low priority", "High performance (no CPU protection)", … */
-export function cpuProtectionText(cpu: CpuSettings | undefined, pauses = 0, pausedMs = 0, sensor?: string | null): string | undefined {
-  if (!cpu) return undefined;
-  if (!cpu.thermalGuard && !cpu.lowPriority && !pauses) return "High performance (no CPU protection)";
-  const guard = cpu.thermalGuard || pauses
-    ? sensor === null && !pauses
-      ? "thermal guard unavailable (no CPU temperature sensor on the server)"
-      : pauses
-      ? `paused ${pauses}× for cooling, ${fmtMs(pausedMs)} in all (pause at ${cpu.pauseAtC} °C, resume at ${cpu.resumeAtC} °C; stage times include the pauses)`
-      : `thermal guard on (pause at ${cpu.pauseAtC} °C${sensor ? `, sensor ${sensor}` : ""}), never paused`
-    : "thermal guard off";
-  return `${guard} · ${cpu.lowPriority ? "low priority" : "normal priority"}`;
+/** What the thermal guard did during a job (job fields; reports keep the same names). */
+export type CpuRun = {
+  cpu?: CpuSettings; runShare?: number; stoppedMs?: number; hardStops?: number; cpuSensor?: string | null; guardUnavailable?: string;
+  tempSeries?: { at: number; pkg: number; max: number }[];
+};
+
+/** "thermal guard off · low priority", "thermal guard (experimental): ran 72% of the time, …", … */
+export function cpuProtectionText(r: CpuRun | undefined): string | undefined {
+  const cpu = r?.cpu;
+  if (!cpu || typeof cpu.lowerC !== "number") return cpu ? "older report (thermal guard v1)" : undefined;
+  const prio = cpu.lowPriority ? "low priority" : "normal priority";
+  const peak = r.tempSeries?.length ? `, hottest ${Math.round(Math.max(...r.tempSeries.map((p) => p.max)))} °C` : "";
+  if (!cpu.thermalGuard && !r.stoppedMs) return `thermal guard off${peak} · ${prio}`;
+  const unavailable = r.guardUnavailable ? `; unavailable at the start (${r.guardUnavailable})` : "";
+  const share = r.runShare != null ? `ran ${Math.round(r.runShare * 100)}% of the time` : "running";
+  const stopped = r.stoppedMs ? `, stopped ${fmtMs(r.stoppedMs)} in all (stage times include it)` : ", never slowed down";
+  const hard = r.hardStops ? `, upper limit hit ${r.hardStops}×` : "";
+  return `thermal guard (experimental): ${share}${stopped}${hard}${peak} · holds ${cpu.lowerC} °C, stops at ${cpu.upperC} °C${unavailable} · ${prio}`;
 }
+
+import { thermalSvg } from "./thermalChart";
 import { verdict as computeVerdict } from "./verdict";
 
 export const REPORT_SCHEMA = "voter-stark-report/v1";
@@ -80,6 +88,8 @@ export type Report = {
     totalMs: number | null;
     stages: { stage: string; startS: number; durationS: number | null }[];
     aggregateMs?: number;
+    /** Vector instructions of the aggregator build (avx512 | avx2 | none). */
+    simd?: string;
     deriveMs?: number;
     verifyMs?: number;
     proofBytes?: number;
@@ -98,12 +108,14 @@ export type Report = {
     mergeMs?: number;
     mergeVerify?: string;
     ram?: AggRam;
-    /** CPU protection of the job and how often the thermal guard paused it (newer reports). */
+    /** CPU settings of the job, what the thermal guard did, and the temperature every 10 s (newer reports). */
     cpu?: CpuSettings;
-    pauses?: number;
-    pausedMs?: number;
-    /** Temperature sensor the guard read (null: none on the server). */
+    runShare?: number;
+    stoppedMs?: number;
+    hardStops?: number;
     cpuSensor?: string | null;
+    guardUnavailable?: string;
+    tempSeries?: { at: number; pkg: number; max: number }[];
     ballotBoxTally: number[];
     proofFile?: string;
     ballotDir?: string;
@@ -154,10 +166,12 @@ export function buildReport(
       totalMs: a.startedAt ? end - a.startedAt : null,
       stages: a.stages.map((s, i) => ({ stage: s.name, startS: (s.at - t0) / 1000, durationS: a.stages[i + 1] ? (a.stages[i + 1].at - s.at) / 1000 : null })),
       ballotBoxTally: a.ballotBoxTally,
-      ...(a.cpu ? { cpu: a.cpu, pauses: a.pauses ?? 0, pausedMs: a.pausedMs ?? 0, cpuSensor: a.cpuSensor } : {}),
+      ...(a.cpu
+        ? { cpu: a.cpu, runShare: a.runShare, stoppedMs: a.stoppedMs ?? 0, hardStops: a.hardStops ?? 0, cpuSensor: a.cpuSensor, guardUnavailable: a.guardUnavailable, tempSeries: a.tempSeries }
+        : {}),
       ...(r
         ? {
-            aggregateMs: r.aggregateMs, deriveMs: r.deriveMs, verifyMs: r.verifyMs, proofBytes: r.proofBytes, peakRssKb: r.peakRssKb,
+            aggregateMs: r.aggregateMs, simd: r.build?.simd, deriveMs: r.deriveMs, verifyMs: r.verifyMs, proofBytes: r.proofBytes, peakRssKb: r.peakRssKb,
             verify: r.verify, electionId: sp!.electionId, eligibilityRoot: hexDigest(sp!.root), receiptRoot: hexDigest(sp!.commitment),
             tally: sp!.tally.slice(0, NUM_CANDIDATES), proofFile: r.proofFile, ballotDir: r.ballotDir, ballotCount: sp!.count,
             groups: r.groups?.length, groupSize: r.groupDepth != null ? 2 ** r.groupDepth : undefined, parallel: r.parallel,
@@ -297,9 +311,11 @@ export function compareRows(reports: Report[]): CompareRow[] {
     row("Proofs / s", (r) => round(par(r)?.proofsPerSec, 2)),
     row("Ballot proof (KiB)", (r) => round(par(r)?.avgProofKiB, 1)),
     row("Aggregate (ms)", (r) => round(r.aggregation?.aggregateMs)),
+    row("Aggregator build", (r) => r.aggregation?.simd),
     row("Derive key (ms)", (r) => round(r.aggregation?.deriveMs)),
     row("Server job total (ms)", (r) => round(r.aggregation?.totalMs ?? undefined)),
-    row("Paused for cooling (ms)", (r) => round(r.aggregation?.pausedMs)),
+    row("Stopped by thermal guard (ms)", (r) => round(r.aggregation?.stoppedMs)),
+    row("Hottest CPU (°C)", (r) => (r.aggregation?.tempSeries?.length ? Math.round(Math.max(...r.aggregation.tempSeries.map((p) => p.max))) : undefined)),
     row("Aggregate proof (KiB)", (r) => round(r.aggregation?.proofBytes != null ? r.aggregation.proofBytes / 1024 : undefined, 1)),
     row("Aggregator peak RAM (GiB)", (r) => round(r.aggregation?.peakRssKb != null ? r.aggregation.peakRssKb / 1024 / 1024 : undefined, 2)),
     row("Aggregate verify", (r) => r.aggregation?.verify),
@@ -355,6 +371,14 @@ function kv(rows: [string, unknown][]): string {
 
 function table(head: string[], rows: unknown[][]): string {
   return `<table><thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+}
+
+/** The job's temperature every 10 s as a chart (package and hottest core), if it recorded any. */
+function temperatureHtml(a: CpuRun): string {
+  const s = a.tempSeries;
+  if (!s || s.length < 2) return "";
+  const refs = a.cpu?.thermalGuard && typeof a.cpu.lowerC === "number" ? [{ c: a.cpu.lowerC, label: `guard target ${a.cpu.lowerC} °C` }, { c: a.cpu.upperC, label: `guard stop ${a.cpu.upperC} °C` }] : [];
+  return `<h3>CPU temperature during the job</h3>${thermalSvg(s.map((p) => p.at), [{ label: "Package", values: s.map((p) => p.pkg) }, { label: "Hottest core", values: s.map((p) => p.max) }], refs)}`;
 }
 
 export function reportHtml(r: Report, compare: Report[] = []): string {
@@ -431,10 +455,11 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
       ["Merge", a.mergeMs != null ? `${fmtMs(a.mergeMs)}; merge tree verify → ${a.mergeVerify}` : undefined],
       ["Peak RAM per stage", a.ram ? Object.entries(a.ram).filter(([, v]) => v).map(([k, v]) => `${k.replace(/Kb$/, "")} ${fmtBytes((v as number) * 1024)}`).join(", ") : undefined],
       ["Aggregate", a.aggregateMs != null ? fmtMs(a.aggregateMs) : undefined],
+      ["Aggregator build", a.simd],
       ["Derive verifier key", a.deriveMs != null ? fmtMs(a.deriveMs) : undefined],
       ["Verify", a.verifyMs != null ? `${fmtMs(a.verifyMs)} → ${a.verify}` : undefined],
       ["Server job total", a.totalMs != null ? fmtMs(a.totalMs) : undefined],
-      ["CPU protection", cpuProtectionText(a.cpu, a.pauses, a.pausedMs, a.cpuSensor)],
+      ["CPU protection", cpuProtectionText(a)],
       ["Aggregate proof size", a.proofBytes != null ? fmtBytes(a.proofBytes) : undefined],
       ["Aggregator peak RAM", a.peakRssKb != null ? fmtBytes(a.peakRssKb * 1024) : undefined],
       ["Election id", a.electionId],
@@ -442,7 +467,7 @@ export function reportHtml(r: Report, compare: Report[] = []): string {
       ["Receipt commitment", a.receiptRoot],
       ["Proof file", a.proofFile],
       ["Ballot files", a.ballotDir],
-    ])}${a.stages.length ? `<h3>Server stages</h3>${table(["Stage", "Start (s)", "Duration (s)"], a.stages.map((s) => [s.stage, s.startS.toFixed(1), s.durationS != null ? s.durationS.toFixed(1) : "–"]))}` : ""}${
+    ])}${temperatureHtml(a)}${a.stages.length ? `<h3>Server stages</h3>${table(["Stage", "Start (s)", "Duration (s)"], a.stages.map((s) => [s.stage, s.startS.toFixed(1), s.durationS != null ? s.durationS.toFixed(1) : "–"]))}` : ""}${
       a.tally ? `<h3>Tally (in proof vs ballot box)</h3>${table(["Candidate", "Aggregate proof", "Ballot box"], a.tally.map((n, c) => [`c${c}`, n, a.ballotBoxTally[c] ?? "–"]))}${barChart(a.tally.map((n, c) => ({ label: `c${c}`, value: n })), "votes", "#10b981")}` : ""
     }</section>`);
   }

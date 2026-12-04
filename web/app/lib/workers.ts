@@ -8,11 +8,16 @@ export function spawn(): Worker {
   return new Worker("/worker.js", { type: "module" });
 }
 
-/** Terminate a worker and reject every call still waiting on it. */
+/**
+ * Terminate a worker and reject every call still waiting on it. Terminating is always our own
+ * decision (the user stopped, or the work no longer needs the worker), never a failure, so the
+ * waiting calls get a `CancelledError`: they are not logged as errors (no console.error, no Next.js
+ * error overlay in development).
+ */
 export function terminate(w: Worker, reason = "cancelled") {
   w.terminate();
   const set = pending.get(w);
-  if (set) for (const reject of [...set]) reject(new Error(reason));
+  if (set) for (const reject of [...set]) reject(new CancelledError(reason));
 }
 
 let nextId = 0;
@@ -78,13 +83,18 @@ export function errText(e: unknown): string {
   return String(e);
 }
 
-/** Run `fn`; on failure rethrow as `"<label>: <cause>"` and log the original with its stack. */
+/**
+ * Run `fn`; on failure rethrow as `"<label>: <cause>"`. The page's console shows the failure in red
+ * (action() logs it); the browser console gets the original with its stack as a warning only: many
+ * failures are expected (attacks that must be rejected, a server job that failed), and
+ * console.error would open the Next.js error overlay in development.
+ */
 export async function step<T>(label: string, fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (e) {
     if (e instanceof CancelledError) throw e;
-    console.error(`[voter_stark] ${label} failed`, e);
+    console.warn(`[voter_stark] ${label} failed`, e);
     const err = new Error(`${label}: ${errText(e)}`);
     (err as any).cause = e;
     throw err;
@@ -92,8 +102,8 @@ export async function step<T>(label: string, fn: () => Promise<T>): Promise<T> {
 }
 
 export class CancelledError extends Error {
-  constructor() {
-    super("cancelled by user");
+  constructor(reason = "stopped by you") {
+    super(reason);
     this.name = "CancelledError";
   }
 }

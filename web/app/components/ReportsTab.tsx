@@ -24,7 +24,7 @@ export function ReportsTab({ verdict, report, compare, deviceNotes, setDeviceNot
     try {
       fn();
     } catch (e) {
-      console.error(e);
+      console.warn(e);
       setErr(String(e));
     }
   };

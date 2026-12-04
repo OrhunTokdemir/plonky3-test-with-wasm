@@ -108,12 +108,17 @@ commitment from `final.json` beside it).
 Two different voters whose 62-bit keys collide (probability about 2^-42 at 1,024 ballots) only
 make the aggregation fail; they can never let a double vote through.
 
-| Ballots | Groups (24 GB budget) | Peak RAM (estimate) | Time (estimate, 8 cores) |
+| Ballots | Groups (24 GB budget) | Peak RAM (estimate) | Time (estimate, 8 cores, AVX2 build) |
 |---|---|---|---|
-| 8 | 1 of 8 | ≈2.3 GB | ≈2.5 min |
-| 32 | 1 of 32 | ≈9 GB | ≈8 min |
-| 128 | 4 of 32, 2 at once, merged 4→2→1 | 16.2 GB measured | ≈17 min |
-| 1,024 | 32 of 32, 2 at once, merged in 5 levels | ≈19 GB | ≈2 h |
+| 8 | 1 of 8 | ≈2.3 GB | ≈30 s |
+| 32 | 1 of 32 | ≈9 GB | ≈1.5 min |
+| 64 | 2 of 32, at once, merged 2→1 | 16.7 GB measured | 99 s measured (AVX-512: 71 s) |
+| 128 | 4 of 32, 2 at once, merged 4→2→1 | 16.2 GB measured | ≈3.5 min |
+| 1,024 | 32 of 32, 2 at once, merged in 5 levels | ≈19 GB | ≈25–30 min |
+
+Times are for the standard AVX2 build on an i7-1165G7. A 32-slot group takes 50–55 s there
+(AVX-512 build: 38 s; generic build: about 5.5× the AVX2 time). The 1,024 figure is extrapolated
+from 64 ballots.
 
 The planner counts ≈9.4 GB per 32-slot group; two groups proven at once peaked at 16.2 GB
 (measured, 128 ballots at depth 10), so the estimate errs on the safe side.
@@ -264,16 +269,19 @@ Follow the runs with `cargo xtask gh-status`, `gh run watch` or the Actions tab.
 The tag starts `release.yml`:
 1. It checks that the tag equals `v` + the version.
 2. It runs all tests (fast and heavy) on Linux and Windows.
-3. `cargo xtask dist` builds the packages: Linux on Ubuntu 24.04, Windows on windows-latest.
+3. `cargo xtask dist` builds the packages: Linux on Ubuntu 24.04, Windows on windows-latest, and
+   `cargo xtask dist --cpu avx512` the Linux AVX-512 package (see "CPU builds").
 4. It unpacks each package and runs it (`cargo xtask smoke-dist`). The Linux package is
-   checked on Ubuntu 24.04 and 26.04, the Windows package on Windows.
-5. It publishes a GitHub release with both archives, `SHA256SUMS` and a GitHub build
-   attestation (`gh attestation verify <archive> --repo <owner>/<repo>`).
+   checked on Ubuntu 24.04 and 26.04, the Windows package on Windows. The AVX-512 package runs
+   fully only on a runner with AVX-512; otherwise `smoke-dist` checks its files and that the
+   start script refuses with a clear message ("PARTIAL").
+5. It publishes a GitHub release with the archives, `SHA256SUMS`, a note on which package to
+   pick, and a GitHub build attestation (`gh attestation verify <archive> --repo <owner>/<repo>`).
 
 A tag with a `-` (for example `v0.2.0-rc.1`) becomes a prerelease.
 
 Package layout:
-- `start.sh` / `start.cmd` and `README.txt`;
+- `start.sh` / `start.cmd`, `README.txt` and `cpu.txt` (the CPU instructions the programs need);
 - `bin/`: `aggregator`, `verify-election`, `voter-stark`;
 - `node/`: Node.js and its licence;
 - `LICENSE.txt` (this project, MIT) and `THIRD_PARTY_LICENSES.txt`: every third-party
@@ -317,6 +325,29 @@ The start script sets:
 
 Build and check a package locally with `cargo xtask dist`, then
 `cargo xtask smoke-dist dist/<archive>`.
+
+### CPU builds
+
+Plonky3's BabyBear field arithmetic uses vector instructions only when the program is compiled
+for them; a plain x86-64 build runs scalar code. So the native programs are built for a CPU level:
+
+| `--cpu` | Compiled for | Target folder | Package | Published |
+|---|---|---|---|---|
+| `avx2` (default) | x86-64-v3 (`.cargo/config.toml`): every Intel Core since 2013, AMD since 2015 | `target/release` | `…-linux-x64`, `…-windows-x64` | GitHub |
+| `avx512` | x86-64-v4: Intel 11th gen Core (Ice/Tiger Lake), Xeon, AMD Zen 4+ (not Intel 12th gen Core and newer) | `target/avx512` | `…-linux-x64-avx512` | GitHub (Linux) |
+| `native` | the CPU of the building machine | `target/native` | `…-native` | local only |
+| `generic` | any x86-64 (no vector code, for CPUs without AVX2) | `target/generic` | `…-compat` | local only |
+
+- `cargo xtask build native --cpu avx512`, `cargo xtask dist --cpu avx512`,
+  `cargo xtask dev --cpu avx512` (the dev server then runs that build's aggregator).
+- Each non-default build sets `RUSTFLAGS` and has its own target folder: it never rebuilds or
+  overwrites `target/release`. Tests and CI use the default AVX2 build, so the tested code is the
+  shipped code.
+- On a CPU without the needed instructions, the package's `start.sh` exits with a clear message
+  (it reads `/proc/cpuinfo`), and the programs themselves say so too instead of crashing with
+  "Illegal instruction" (`voter_stark::cpu::cpu_guard`).
+- The aggregator's result says which build ran (`build.simd`: `avx512`, `avx2` or `none`); the
+  result page, the reports and `verify-election` show it, so timings stay comparable.
 
 ### Cargo feature `aggregation`
 
@@ -383,28 +414,49 @@ job by itself in these cases:
   the default;
 - when the Next.js server stops.
 
-The aggregator itself exits if the server process dies. If it was paused for cooling at that
-moment (see below), the next server start stops it.
+The aggregator itself exits if the server process dies. If the thermal guard had it stopped at
+that moment (see below), the next server start stops it.
 
-**CPU protection.** A long aggregation keeps CPU cores at 100% for hours. Setup → Advanced →
-**CPU protection** has two switches. Both are on by default ("Protected"), and **High
-performance** turns both off. They apply to every server job: run, security tests and
-benchmarks.
-- **Pause when the CPU is hot:** the server pauses the aggregator while the CPU is at or above
-  90 °C (two readings in a row, every 2 s) and resumes it at 75 °C. Both temperatures can be
-  changed.
-  - The header line then says "⏸ Paused for cooling" and has a **Resume now** button.
-  - Paused time does not count against the time limit, and heat never cancels a job.
-  - The result and the reports say how often and how long the job paused.
+**CPU.** A long aggregation keeps CPU cores at 100% for a long time (up to half an hour or more). Setup → Advanced → **CPU** sets,
+for every server job (run, security tests, benchmarks):
+- **Profile:** Normal (default: low priority, thermal guard off), Cool (experimental: thermal
+  guard on), High performance (normal priority), or Custom.
+- **Groups at once:** Auto (as many as the memory budget allows) or fewer. Fewer groups at once
+  means less heat and memory and a longer run. Fixed once the job runs.
 - **Low priority:** the aggregator runs "below normal" (nice 10), so it yields to programs you
-  use.
+  use. While a job runs it can only be switched on: the OS does not let a normal user raise a
+  process's priority again.
+- **Thermal guard (experimental, off by default):** a controller holds the CPU's 15 s average
+  temperature at the **lower limit** (default 85 °C) by letting the aggregator run only part of
+  each second, and stops it completely while the CPU is at the **upper limit** (default 95 °C;
+  two readings in a row) until the average is back at the lower limit.
+  - On a hot laptop it can slow a job so much that it does not finish in a reasonable time.
+    Watching the temperature yourself is the reliable protection: **Console → Temperature**
+    shows the package and every core live (the last 10 minutes, with a table view).
+  - The guard, both limits and low priority can be changed while the job runs, in Setup or in
+    the header's **Job details** (`PATCH`). The header shows "running 70% (target 85 °C)" or
+    "⏸ Stopped" with a **Resume now** button (switches the guard off).
+  - Stopped time does not count against the time limit, and heat never cancels a job.
+  - The result and the reports say how much of the time it ran, how long it was stopped, how
+    often it hit the upper limit and the hottest temperature; the HTML report has a temperature
+    chart and the Excel workbook a Temperatures sheet.
+- **Cooling tips** (folded under the settings; the app never changes them for you): turbo off,
+  the power-saver profile, fewer groups at once, a stand or cooling pad.
 
 Where the temperature comes from:
-- **Linux:** the `x86_pkg_temp` thermal zone, or hwmon `coretemp` / `k10temp`.
-- **Windows:** LibreHardwareMonitor or OpenHardwareMonitor, if one of them runs; otherwise the
-  ACPI thermal zone.
-- **No sensor** (for example a VM): the guard shows "not available" and the job runs
-  unprotected.
+- **Linux:** hwmon `coretemp` (package and every core) or `k10temp` (package), else the
+  `x86_pkg_temp` / CPU thermal zone (package only).
+- **Windows:** LibreHardwareMonitor or OpenHardwareMonitor, if one of them runs (package and
+  cores); otherwise the ACPI thermal zone.
+
+A missing sensor never stops a job:
+- **Before a job starts** with the guard on, the page reads the temperature. If it cannot, it
+  asks "CPU temperature sensors cannot be read … Start anyway, I'll watch it / Cancel". The
+  answer is remembered for the page session; the log and the result say "thermal guard
+  unavailable".
+- **While a job runs,** a failed reading (3 s timeout) means the guard does nothing: the
+  aggregator runs at full speed, the header says "CPU – (no reading)", and the console gets one
+  warning line. When readings come back, the guard works again.
 
 For tests, `AGGREGATOR_FAKE_CPU_TEMP_FILE=<file>` makes the server read the temperature in °C
 from that file.
@@ -414,7 +466,7 @@ own output. It opens by itself on errors.
 
 The **Reports** tab downloads the current session (or a past server job loaded by id) as a
 self-contained **HTML** page (print it to PDF), an **Excel** workbook (Summary, Verdict, Setup, Proving,
-Ballots, Pipeline, Benchmark, Security tests, Group-size sweep, Aggregation stages, Receipts,
+Ballots, Pipeline, Benchmark, Security tests, Group-size sweep, Aggregation stages, Temperatures, Receipts,
 Comparison, Log) or **JSON**. Optional free-text "device
 notes" and the server's CPU/RAM go into the report unless the privacy toggle is off. Runs are kept
 in the browser's history (last 20); select several, or import older `.json`/`.html` reports, to
@@ -466,7 +518,7 @@ Measured on the development machine, single-threaded native unless noted:
   the aggregator rebuilds its FRI query paths, before the circuit runs. Duplicate nullifiers and
   mixed elections are rejected inside the circuit.
 - **Turnout cap:** one aggregation takes at most 1,024 ballots (`MAX_TURNOUT_DEPTH`): 32 groups
-  and about 2 hours on an 8-core machine. Deeper trees (up to 2^16 registered voters) are
+  and about half an hour on an 8-core machine (AVX2 build). Deeper trees (up to 2^16 registered voters) are
   supported for registration and ballots; their turnout per aggregation is still capped.
 - **Job state is in memory:** the job queue lives in the Next.js server process; finished
   jobs persist in `proofs/work/jobs/`; a job still running when the server stops is killed, not

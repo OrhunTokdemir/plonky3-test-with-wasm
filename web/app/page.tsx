@@ -8,6 +8,7 @@ import { GlossaryPanel } from "./components/GlossaryPanel";
 import { HistoryCard } from "./components/HistoryCard";
 import { ReportsTab } from "./components/ReportsTab";
 import { RunWizard, type RunStep } from "./components/RunWizard";
+import type { AggSettings } from "./components/run/SetupStep";
 import { SecurityTests } from "./components/SecurityTests";
 import { ServerJobBar } from "./components/ServerJobPanel";
 import { ServerLine } from "./components/ServerCard";
@@ -20,7 +21,7 @@ import {
   BENCH_BALLOTS, benchmarkDepths, newSession, onJobsChanged, proveAll, runningJobs, stopJob, updateServerJob, type Session,
 } from "./lib/stages";
 import { emptySuite, runSuite, type SuiteState } from "./lib/suite";
-import { DEFAULT_CPU, emptyState, type CpuSettings, type ServerInfo, type Stage } from "./lib/types";
+import { cpuError, DEFAULT_CPU, emptyState, type CpuSettings, type ServerInfo, type Stage } from "./lib/types";
 import { verdict } from "./lib/verdict";
 import { call, errText, fetchJson, spawn, terminate } from "./lib/workers";
 
@@ -40,15 +41,16 @@ const MODES: { id: Mode; label: string; hint: string }[] = [
 ];
 type Prefs = {
   depth: number; turnout: number; budgetGb: number; merge: boolean; workers: number; pattern: string; deviceNotes: string; includePrivate: boolean; mode: Mode;
-  keepAlive: boolean; cpu: CpuSettings;
+  keepAlive: boolean; cpu: CpuSettings; parallel: number | null;
 };
 
 /** Saved CPU settings, if well-formed (the server re-checks the limits). */
 function cpuPref(v: unknown): CpuSettings | null {
   const c = v as Partial<CpuSettings> | undefined;
   if (!c || typeof c !== "object") return null;
-  if (typeof c.lowPriority !== "boolean" || typeof c.thermalGuard !== "boolean" || !Number.isInteger(c.pauseAtC) || !Number.isInteger(c.resumeAtC)) return null;
-  return { lowPriority: c.lowPriority, thermalGuard: c.thermalGuard, pauseAtC: c.pauseAtC!, resumeAtC: c.resumeAtC! };
+  // Settings saved by an older version (pauseAtC/resumeAtC) fall back to the defaults: the guard is opt-in now.
+  const out = { lowPriority: c.lowPriority, thermalGuard: c.thermalGuard, lowerC: c.lowerC, upperC: c.upperC } as CpuSettings;
+  return cpuError(out) ? null : out;
 }
 
 function readPrefs(): Partial<Prefs> {
@@ -67,7 +69,7 @@ export default function Home() {
   const [range, setRange] = useState({ min: 1, max: 16, recommended: 10 });
   const [depth, setDepth] = useState(1);
   const [turnout, setTurnoutRaw] = useState(2);
-  const [agg, setAgg] = useState({ budgetGb: DEFAULT_BUDGET_GB, merge: true, cpu: { ...DEFAULT_CPU } });
+  const [agg, setAgg] = useState<AggSettings>({ budgetGb: DEFAULT_BUDGET_GB, merge: true, cpu: { ...DEFAULT_CPU }, parallel: null });
   const [confirmEl, ask] = useConfirm();
   const [workers, setWorkers] = useState(4);
   const [cores, setCores] = useState(8);
@@ -111,7 +113,8 @@ export default function Home() {
     if (typeof p.depth === "number") setDepth(p.depth);
     if (typeof p.turnout === "number") setTurnoutRaw(p.turnout);
     const cpu = cpuPref(p.cpu) ?? { ...DEFAULT_CPU };
-    setAgg(typeof p.budgetGb === "number" && typeof p.merge === "boolean" ? { budgetGb: p.budgetGb, merge: p.merge, cpu } : { budgetGb: DEFAULT_BUDGET_GB, merge: true, cpu });
+    const parallel = Number.isInteger(p.parallel) && (p.parallel as number) >= 1 && (p.parallel as number) <= 32 ? (p.parallel as number) : null;
+    setAgg(typeof p.budgetGb === "number" && typeof p.merge === "boolean" ? { budgetGb: p.budgetGb, merge: p.merge, cpu, parallel } : { budgetGb: DEFAULT_BUDGET_GB, merge: true, cpu, parallel });
     setWorkers(typeof p.workers === "number" ? p.workers : Math.min(hc, 8));
     if (typeof p.pattern === "string") setPattern(p.pattern);
     if (typeof p.deviceNotes === "string") setDeviceNotes(p.deviceNotes);
@@ -134,7 +137,7 @@ export default function Home() {
   useEffect(() => {
     if (!prefsLoaded) return;
     try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, turnout, budgetGb: agg.budgetGb, merge: agg.merge, cpu: agg.cpu, workers, pattern, deviceNotes, includePrivate, mode, keepAlive } satisfies Prefs));
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ depth, turnout, budgetGb: agg.budgetGb, merge: agg.merge, cpu: agg.cpu, parallel: agg.parallel, workers, pattern, deviceNotes, includePrivate, mode, keepAlive } satisfies Prefs));
     } catch {
       // Private mode or blocked storage: settings just aren't remembered.
     }
@@ -152,18 +155,59 @@ export default function Home() {
     aggOptions.budgetGb = agg.budgetGb;
     aggOptions.merge = agg.merge;
     jobOptions.cpu = { ...agg.cpu };
+    jobOptions.parallel = agg.parallel;
   }, [agg]);
 
   // Server jobs: re-render on changes; stop them when the page closes (unless kept alive).
   useEffect(() => {
     jobOptions.keepAlive = keepAlive;
   }, [keepAlive]);
+  // Thermal guard on but no temperature reading: ask before a job starts (stages.ts checkSensorBeforeStart).
+  useEffect(() => {
+    jobOptions.confirmNoSensor = (why) =>
+      ask({
+        title: "CPU temperature sensors cannot be read",
+        body: (
+          <>
+            <p>
+              The server could not read the CPU temperature ({why}), so the thermal guard cannot protect this run. Are you sure you want to start?
+            </p>
+            <p>
+              Watch the temperature yourself while it runs (e.g. <code>watch sensors</code> on Linux, LibreHardwareMonitor on Windows) and stop the job if it
+              gets too hot.
+            </p>
+          </>
+        ),
+        confirm: "Start anyway, I'll watch it",
+        cancel: "Cancel",
+      });
+    return () => {
+      jobOptions.confirmNoSensor = undefined;
+    };
+  }, [ask]);
   useEffect(() => onJobsChanged(notify), [notify]);
   useEffect(() => {
     window.addEventListener("pagehide", beaconStopJobs);
     return () => window.removeEventListener("pagehide", beaconStopJobs);
   }, []);
   const jobs = runningJobs();
+  // Setup's CPU settings also go to running jobs, so they can be changed mid-run from there too.
+  const setAggLive = (a: AggSettings) => {
+    const before = agg.cpu;
+    setAgg(a);
+    const change: { thermalGuard?: boolean; lowerC?: number; upperC?: number; lowPriority?: boolean } = {};
+    if (a.cpu.thermalGuard !== before.thermalGuard) change.thermalGuard = a.cpu.thermalGuard;
+    if (a.cpu.lowerC !== before.lowerC) change.lowerC = a.cpu.lowerC;
+    if (a.cpu.upperC !== before.upperC) change.upperC = a.cpu.upperC;
+    if (a.cpu.lowPriority !== before.lowPriority) change.lowPriority = a.cpu.lowPriority;
+    if (!Object.keys(change).length) return;
+    for (const j of runningJobs()) {
+      if (j.status !== "running") continue;
+      updateServerJob(j.jobId, change)
+        .then((note) => note && log(R, "server", `job ${j.jobId.slice(0, 8)}: ${note}`, "warn"))
+        .catch((x) => log(R, "server", errText(x), "error"));
+    }
+  };
 
   const busyLabel = R.state.busy ?? T.state.busy ?? B.state.busy;
   const busy = busyLabel !== null;
@@ -210,7 +254,7 @@ export default function Home() {
    */
   async function confirmDepth(d: number, n: number, what: string): Promise<boolean> {
     if (d <= range.recommended) return true;
-    const plan = aggPlan(n, agg.budgetGb, cores, agg.merge);
+    const plan = aggPlan(n, agg.budgetGb, cores, agg.merge, agg.parallel);
     return ask({
       title: `Experimental depth ${d}`,
       confirm: "Yes, continue",
@@ -224,7 +268,7 @@ export default function Home() {
             {(2 ** range.recommended).toLocaleString("en")} voters). Building the voter list and the paths takes longer, and the page holds more data.
           </p>
           <p className="muted">
-            {what}: {n.toLocaleString("en")} ballot(s) · {planText(plan)} · {fmtEstimate(runSeconds(n, Math.min(workers, cores), agg.budgetGb))} · peak ≈{plan.ramGb.toFixed(1)} GB server memory.
+            {what}: {n.toLocaleString("en")} ballot(s) · {planText(plan)} · {fmtEstimate(runSeconds(n, Math.min(workers, cores), agg.budgetGb, agg.parallel))} · peak ≈{plan.ramGb.toFixed(1)} GB server memory.
           </p>
         </>
       ),
@@ -356,11 +400,17 @@ export default function Home() {
               setKeepAlive(on);
               updateServerJob(j.jobId, { keepAlive: on }).catch((x) => log(R, "server", errText(x), "error"));
             }}
-            onThermalGuard={(on) =>
-              updateServerJob(j.jobId, { thermalGuard: on })
-                .then(() => log(R, "server", `job ${j.jobId.slice(0, 8)}: thermal guard ${on ? "on" : "off (resumed if it was paused)"}`, on ? "info" : "warn"))
-                .catch((x) => log(R, "server", errText(x), "error"))
-            }
+            onCpuChange={async (change) => {
+              try {
+                const note = await updateServerJob(j.jobId, change);
+                const what = Object.entries(change).map(([k, v]) => `${k} ${v}`).join(", ");
+                log(R, "server", `job ${j.jobId.slice(0, 8)}: ${what}${note ? ` (${note})` : ""}`, note ? "warn" : "info");
+                return note;
+              } catch (x) {
+                log(R, "server", errText(x), "error");
+                throw x;
+              }
+            }}
           />
         ))}
         <ServerLine info={server} error={serverErr} />
@@ -378,7 +428,7 @@ export default function Home() {
             turnout={turnout}
             setTurnout={setTurnout}
             agg={agg}
-            setAgg={setAgg}
+            setAgg={setAggLive}
             cores={cores}
             serverFreeGb={server ? server.freeMemBytes / 1024 ** 3 : undefined}
             thermal={server ? { sensor: server.thermalSensor ?? null, tempC: server.cpuTempC ?? null, windows: server.os.startsWith("Windows") } : undefined}
@@ -459,6 +509,7 @@ export default function Home() {
 
       <ConsolePanel
         lines={lines}
+        job={jobs.find((j) => j.status === "running") ?? jobs[0]}
         onClear={() => {
           for (const S of [R, T, B]) S.state.log = [];
           notify();

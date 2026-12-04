@@ -66,7 +66,7 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
 | `chain/` | Stores aggregate proofs on Ethereum (Foundry contracts + `voter-chain` CLI); see `chain/README.md` | Ethereum / anvil |
 | `xtask/` | `cargo xtask`: every build, test, demo, release and GitHub task (the single source for CI and the panel) | developer machine, CI |
 | `devtools/` | Local web panel for the xtask tasks (`node devtools/panel.mjs`) | developer machine |
-| `.github/workflows/` | `ci.yml` (fast), `heavy.yml` (by hand), `release.yml` (tag → Linux/Windows packages) | GitHub Actions |
+| `.github/workflows/` | `ci.yml` (fast), `heavy.yml` (by hand), `release.yml` (tag → Linux/Windows packages, plus Linux AVX-512) | GitHub Actions |
 
 ### What the web app is for
 
@@ -168,8 +168,14 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   commitment)`, `min_depth`/`max_depth`/`default_depth`/`recommended_max_depth`/
   `max_turnout_depth`/`max_group_depth`).
 - `web/app/api/aggregate/jobs.ts`: the background job queue (API contract under Web notes).
-  `platform.ts` next to it holds everything OS-specific about CPU protection: temperature
-  sensors, pause/resume, low priority and the leftover-aggregator check (Linux and Windows).
+  `platform.ts` next to it holds everything OS-specific about the CPU: temperature sensors
+  (`readTemps`: package + cores, never throws, 3 s timeout), pause/resume, priority and the
+  leftover-aggregator check (Linux and Windows). `web/app/api/thermal/route.ts` serves one reading
+  for the live chart and the pre-start check.
+- `src/cpu.rs`: `simd_level()` (avx512 | avx2 | none, from `cfg!(target_feature)`) and
+  `cpu_guard()`, called first in the three `main`s (clear message instead of SIGILL).
+- `xtask/src/cpu.rs`: the `--cpu` builds (table in README "CPU builds"), `cpu.txt`, the CPU
+  flags a package needs.
 - `web/public/worker.js`: worker commands.
   - `ping` (depth limits), `setup { depth, voters }` (also returns `registrarKey`, `fingerprint`,
     and `paths` only for the listed voters: all paths at depth 16 would be ~37 MB), `paths`.
@@ -211,7 +217,9 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
   - `web/app/components/`:
     - `RunWizard` + `run/*Step.tsx`, `SecurityTests`, `Benchmarks`, `ReportsTab`, `HistoryCard`;
     - `VerdictCard`, `Explainer` (+ `Status`), `Term` + `GlossaryPanel`, `ThemeSwitch`;
-    - `ConsolePanel`, `ServerCard`, `ui.tsx`;
+    - `ConsolePanel` (tabs Technical log · Temperature), `ThermalPanel` (live package/core chart,
+      polls `/api/thermal` only while shown; geometry and the report's SVG in `lib/thermalChart.ts`),
+      `ServerCard`, `ui.tsx`;
     - `ServerJobPanel.tsx` (`ServerJobBar`): while a server job runs, one status line in the
       header, shown from every section. It has the pid, elapsed and time left, a **■ Stop**
       (kill) button and a "▸ Job details" toggle. The details are folded by default (the choice
@@ -220,10 +228,12 @@ with hiding FRI, Poseidon2 over BabyBear), Plonky3-recursion for aggregation, an
       - "keep running if I close this page";
       - copyable `kill <pid>` / `kill -9 <pid>` / `ps -p` commands, with `pgrep` / `pkill` folded
         further;
-      - the "Pause when the CPU is hot" checkbox (PATCH `thermalGuard`).
+      - live CPU controls (PATCH): thermal guard on/off, lower and upper limit, low priority (can
+        only be switched on), the sensor and what the guard did so far.
 
-      The line also shows the CPU temperature. While the thermal guard holds the job it shows
-      "⏸ Paused for cooling" and a **▶ Resume now** button, which switches the guard off.
+      The line also shows the CPU temperature, "running N% (target 85 °C)" with the guard on,
+      "CPU – (no reading)" without a reading, and "⏸ Stopped" with a **▶ Resume now** button
+      (switches the guard off) while it is stopped at the upper limit.
 
       It replaces the header's "Running: … [Cancel]" line while the job runs. Keep it compact; it
       must not push the page content down.
@@ -256,10 +266,11 @@ cargo xtask test chain       # forge test + chain cargo test (Ethereum proof sto
 cargo xtask smoke            # CLI election at depth 1 + verify-election on its result
 cargo xtask ci               # fast + web + chain + smoke (= GitHub CI);  cargo xtask all = ci + heavy
 cargo xtask build all        # build wasm (web/public/pkg), build native (aggregator, verify-election, CLI), build web
+cargo xtask build native --cpu avx512       # also native / generic: own target folder, never touches target/release
 cargo xtask demo [<depth> [<turnout>]]      # CLI demo incl. groups + merge (default depth 3)
 cargo xtask verify proofs/results/<folder>  # verify-election: independent check
-cargo xtask dev              # next dev (without the AI-agent env variables)
-cargo xtask dist             # release package for this OS in dist/ (+ .sha256), with the pinned Node.js
+cargo xtask dev [--cpu …]    # next dev (without the AI-agent env variables); --cpu = that build's aggregator
+cargo xtask dist [--cpu …]   # release package for this OS in dist/ (+ .sha256), with the pinned Node.js
 cargo xtask smoke-dist dist/<archive>       # unpack elsewhere, run CLI, verify-election, start script, HTTP checks
 cargo xtask bump <version> / release-check v<version> / bump-node <node version>
 cargo xtask remote ci [--windows] / remote heavy [--os linux|windows|both] / gh-status   # GitHub (gh CLI)
@@ -277,8 +288,15 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   - `heavy.yml`: only by hand and from releases. The user's Actions usage is limited, so never
     add heavy work to push or PR triggers.
   - `release.yml`: on tag `v*`. It runs every test on both OSes, `dist` on Ubuntu 24.04 and
-    Windows, then `smoke-dist` on 24.04, 26.04 and Windows. Last it publishes the archives,
-    `SHA256SUMS` and the build attestation.
+    Windows plus `dist --cpu avx512` on Ubuntu 24.04, then `smoke-dist` on 24.04, 26.04 and
+    Windows (the AVX-512 package runs fully only on a runner with AVX-512, otherwise a partial
+    check). Last it publishes the archives, `SHA256SUMS`, a "which package" note and the build
+    attestation.
+- **CPU builds.** `.cargo/config.toml` builds native code for x86-64-v3 (AVX2): Plonky3's
+  BabyBear field is vectorized only with `target_feature`s set. Tests, CI and the standard
+  packages use it. `--cpu avx512|native|generic` sets `RUSTFLAGS` (replaces the config) and
+  `--target-dir target/<cpu>`; it must never write `target/release`. `Cmd.env` carries such
+  variables (shown before the command in `plan` and the panel).
 - **Workflows only call `cargo xtask` tasks.** Put the logic in `xtask/src/tasks.rs` (a new
   task shows up in `help`, `plan`, `list --json` and the panel), not in YAML.
 - Actions are pinned by commit SHA. Every job has `timeout-minutes`.
@@ -357,38 +375,51 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   `web/node_modules/next/dist/docs/` before using Next-specific APIs.
 - API contract (background job, never runs recursion in wasm):
   - `POST /api/aggregate` with
-    `{ root, rootSignature, registrarKey?, electionId, depth, ballots: [{ nullifier, vote, proof (bytes or base64) }; 1..=min(2^depth, 1024)], keepAlive?, budgetGb?, merge?, maxGroupDepth?, resumeOf?, cpu? }`
+    `{ root, rootSignature, registrarKey?, electionId, depth, ballots: [{ nullifier, vote, proof (bytes or base64) }; 1..=min(2^depth, 1024)], keepAlive?, budgetGb?, merge?, maxGroupDepth?, parallel? 1..=32, resumeOf?, cpu?, guardUnavailable? }`
     returns `202 { ok, jobId, status, stage }` immediately. The server sets `checkpointDir` to
     `proofs/work/checkpoints/<resumeOf ?? jobId>` (a client-sent `checkpointDir` is refused), so
     "Restart, reusing finished groups" skips groups an earlier job finished.
   - `GET /api/aggregate/<jobId>` returns
     `{ ok, id, depth, ballots, status: queued|running|done|error|cancelled, stage, stages[{name, at}], log[{at, line}],
-    pid?, limitMs, deadlineAt?, keepAlive, lastPolledAt, cancelReason?, elapsedMs, cpu, cpuTempC?, cpuSensor?,
-    paused?{since, tempC, stage}, pausedMs, pauses, result?, error? }`
+    pid?, limitMs, deadlineAt?, keepAlive, lastPolledAt, cancelReason?, elapsedMs, cpu, cpuTempC?, cpuTempAvgC?, cpuSensor?,
+    cores?[{label, c}], critC?, thermalNote?, duty, paused?{since, tempC, stage}, stoppedMs, hardStops, runShare?,
+    tempSeries[{at, pkg, max}], guardUnavailable?, result?, error? }`
     (`log` = last 200 aggregator stderr lines). Every GET counts as "a page is watching".
-  - `DELETE /api/aggregate/<jobId>` stops the job (SIGTERM, then SIGKILL after 5 s).
-  - `PATCH /api/aggregate/<jobId>` with `{ extendMinutes?: 1..120, noLimit?: true, keepAlive?: boolean, thermalGuard?: boolean }`.
-    `thermalGuard: false` resumes a paused job at once ("Resume now").
-  - **CPU protection** (`jobs.ts` and `platform.ts`; settings `CpuSettings` in `lib/types.ts`):
-    - the optional POST `cpu: { lowPriority?, thermalGuard?, pauseAtC? 60..=100, resumeAtC? 40..=pauseAtC−5 }`
-      defaults to both on, 90/75; `route.ts` validates it, and it stays in the server (never
-      sent to the aggregator);
+  - `DELETE /api/aggregate/<jobId>` stops the job (SIGTERM, then SIGKILL after 5 s). Stopping a
+    finished job answers 200 with its status.
+  - `PATCH /api/aggregate/<jobId>` with `{ extendMinutes?: 1..120, noLimit?: true, keepAlive?: boolean,
+    thermalGuard?: boolean, lowerC?, upperC?, lowPriority?: boolean }` (limits checked like POST's `cpu`).
+    Answers `{ ok, …, note? }`: `note` says why a change was not applied (priority cannot be raised).
+  - `GET /api/thermal`: `{ ok: true, at, pkg, sensor, cores[{label, c}], critC }` or
+    `{ ok: false, at, reason, detail, text }`.
+  - **CPU** (`jobs.ts` and `platform.ts`; settings `CpuSettings` in `lib/types.ts`):
+    - the optional POST `cpu: { lowPriority?, thermalGuard?, lowerC? 60..=95, upperC? lowerC+5..=100 }`
+      defaults to low priority on, **thermal guard off**, 85/95 (`DEFAULT_CPU`, checked by
+      `cpuError`); it stays in the server (never sent to the aggregator);
     - **low priority:** `os.setPriority(pid, 10)` right after spawn (nice 10 / `BELOW_NORMAL`);
-    - **thermal guard:** reads the temperature every 2 s (`platform.ts`: `readCpuTemp`), pauses
-      after 2 readings ≥ `pauseAtC` (SIGSTOP; Windows: `NtSuspendProcess` through a
-      PowerShell helper), and resumes at ≤ `resumeAtC`;
-    - the watchdog skips the time limit while paused, and the resume moves `deadlineAt` by the
-      paused time;
-    - heat never cancels a job;
+      mid-run it can only be switched on;
+    - **thermal guard (experimental, opt-in; keep it so):** reads the temperature every 1 s,
+      keeps a 15 s average and runs the aggregator `duty` of each second (0.1..1, adjusted every
+      5 s toward `lowerC`); 2 readings ≥ `upperC` stop it until the average is ≤ `lowerC`
+      (SIGSTOP/SIGCONT; Windows: `NtSuspendProcess` through the shared PowerShell helper);
+    - stopped time moves `deadlineAt`; heat never cancels a job;
+    - **a failed reading never stops or slows a job:** the guard runs it at full speed and logs one
+      warning per outage, then works again when readings return. Before a job starts with the
+      guard on, the page reads `/api/thermal` and asks "Start anyway, I'll watch it / Cancel"
+      (`checkSensorBeforeStart` in `stages.ts`; the reason goes to the job as `guardUnavailable`);
     - `AGGREGATOR_FAKE_CPU_TEMP_FILE=<file>` replaces the sensor (tests; a missing file = no
-      sensor).
-    - **Every pause must be undone before a kill.** A Unix SIGTERM to a stopped process waits for
-      SIGCONT, so `cancelJob` and the exit hook call `resumeSync` first.
+      sensor; cores are derived from it).
+    - **Every stop must be undone before a kill.** A Unix SIGTERM to a stopped process waits for
+      SIGCONT, so `cancelJob` (`releaseGuard`) and the exit hook call `resumeSync` first.
     - While an aggregator runs, `proofs/work/active-aggregator.json` holds
-      `{ pid, startTicks, bin }`. Once per server process (the first job, or `/api/info`),
-      `stopLeftover` checks for a leftover from a hard-killed server: if it is still alive with
-      the same start time and binary, it gets SIGCONT (its parent watchdog then exits), then
-      SIGKILL after 3 s. It never touches a child of this server.
+      `{ pid, startTicks, bin, server: { pid, startTicks } }`. Once per server process (the first
+      job, or `/api/info`), `stopLeftover` checks for a leftover from a hard-killed server: if it
+      is still alive with the same start time and binary and its server is gone, it gets SIGCONT
+      (its parent watchdog then exits), then SIGKILL after 3 s. It never touches a child of this
+      server or of another running server sharing the folder.
+  - **A user stop is not an error.** Cancel, ■ Stop and worker termination reject with
+    `CancelledError` and log "stopped by you" as a warning. Never `console.error` an expected
+    failure (it opens the Next.js dev overlay); `step()` uses `console.warn`.
   - `POST /api/aggregate/<jobId>/stop` is the `sendBeacon` target on `pagehide`; it ignores
     keep-alive jobs.
   - Optional POST fields `skipPrechecks`, `aggregateAttacks`, `registrarKey`, `budgetGb`, `merge`
@@ -396,17 +427,17 @@ Always build and test with `--release`; recursion is unusably slow in debug.
   - **No rogue aggregation:** `jobs.ts` kills a job in each of these cases:
     - on DELETE, or on the page's beacon;
     - after 60 s without a status poll (crashed browser, sleeping laptop), unless `keepAlive`;
-    - at its time limit: max(10 min, 4 × the expected time for its ballots, from
-      `lib/estimates.ts`), or `AGGREGATOR_TIME_LIMIT_S`;
+    - at its time limit: max(10 min, 4 × `GENERIC_SLOWDOWN` × the expected time for its ballots,
+      from `lib/estimates.ts`), or `AGGREGATOR_TIME_LIMIT_S`;
     - on SIGINT/SIGTERM/SIGHUP/exit of the Node server.
 
     A hard-killed server is covered by the aggregator's parent watchdog, and a paused aggregator
     (watchdog frozen) by the leftover check above. Each of these paths was verified by hand. The page's Cancel button also stops running server jobs.
   - `GET /api/info` returns the server's CPU model, cores, RAM, OS, Node, aggregator build time, git commit,
-    and `cpuTempC` / `thermalSensor` (null: no sensor, the thermal guard is unavailable).
+    and `cpuTempC` / `thermalSensor` (null: no reading; `/api/thermal` says why).
   - `result` is the aggregator's output: `{ ok, depth, turnout, groupDepth, parallel, merge, budgetGb,
     aggregateMs, buildMs, deriveMs, verifyMs, peakRssKb?, ram, verify, groups[{ statement, ballots,
-    proofFile, proofBytes, proveMs, resumed }], merged?{ levels, mergeMs, deriveVerifyMs, verify },
+    proofFile, proofBytes, proveMs, resumed }], merged?{ levels, mergeMs, deriveVerifyMs, verify }, build{ simd },
     proofBytes, proofFile, proofDir, ballotDir, ballotFiles[n], statement[45], receipts[n][9·g],
     receiptGroups[n], groupRoots[groups][8], attacks? }` with `n` = ballots in request order and
     `g` = group depth. Read the statement with `statementParts` (`lib/types.ts`).
@@ -440,7 +471,7 @@ Always build and test with `--release`; recursion is unusably slow in debug.
 
 - There is no test where a forged child proof reaches the in-circuit verifier. Today the
   invalid-child case fails earlier, in FRI path reconstruction.
-- At most 1,024 ballots per aggregation (32 groups, about 2 hours). More would need a bigger
+- At most 1,024 ballots per aggregation (32 groups, about 25–30 min with the AVX2 build). More would need a bigger
   `COUNT_BITS` (11 now) and longer runs, not a new design.
 - Proving one group is single-threaded; the aggregator runs several groups at once when the
   memory budget allows. An optional `parallel` feature (`p3-circuit-prover/parallel`) could speed
@@ -452,8 +483,12 @@ Always build and test with `--release`; recursion is unusably slow in debug.
     server it runs on until the next server start stops it (leftover check);
   - the `MemAvailable` budget cap is Linux-only;
   - `publish::stamp()` falls back to UTC;
-  - the CPU protection's Windows paths (PowerShell helper, WMI sensors, suspend/resume) are
-    type-checked but were tested only on Linux, so check them on a real Windows machine.
-- The time estimates are measured up to 128 ballots (4 groups of 32, 2 at once, 16.2 GB peak,
-  stop and restart from checkpoints verified in the browser) and extrapolated beyond; re-measure
-  a full 1,024-ballot run and update `lib/estimates.ts`.
+  - the CPU protection's Windows paths (PowerShell helper, WMI sensors incl. per-core
+    temperatures, suspend/resume) are type-checked but were tested only on Linux, so check them
+    on a real Windows machine;
+  - there is no Windows AVX-512 package (Linux only) and no start-script CPU check on Windows (the
+    programs' own `cpu_guard` covers it).
+- The time estimates (`lib/estimates.ts`) are measured with the AVX2 build up to 64 ballots (2
+  groups of 32 at once and one merge: 99 s, 16.7 GB peak) and extrapolated beyond; re-measure a
+  full 1,024-ballot run and update them. The server's time limit allows for the ~5.5× slower
+  generic build (`GENERIC_SLOWDOWN`).

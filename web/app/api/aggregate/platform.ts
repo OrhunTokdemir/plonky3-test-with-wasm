@@ -1,88 +1,134 @@
-// Everything OS-specific about protecting the CPU during a server aggregation (jobs.ts):
-// reading the CPU temperature, pausing and resuming the aggregator, lowering its priority, and
-// finding an aggregator a hard-killed server left behind. The rest of the server is OS-agnostic.
+// Everything OS-specific about the CPU during a server aggregation (jobs.ts, /api/thermal):
+// reading the CPU temperatures, pausing and resuming the aggregator, its priority, and finding an
+// aggregator a hard-killed server left behind. The rest of the server is OS-agnostic.
 //
 // | what              | Linux                                   | Windows                                       |
 // |-------------------|-----------------------------------------|-----------------------------------------------|
-// | CPU temperature   | thermal zone x86_pkg_temp, hwmon        | LibreHardwareMonitor / OpenHardwareMonitor    |
-// |                   | coretemp / k10temp                      | WMI, else MSAcpi_ThermalZoneTemperature       |
+// | CPU temperatures  | hwmon coretemp (package + cores),       | LibreHardwareMonitor / OpenHardwareMonitor    |
+// |                   | k10temp, thermal zone x86_pkg_temp      | WMI (package + cores), else ACPI thermal zone |
 // | pause / resume    | SIGSTOP / SIGCONT                       | NtSuspendProcess / NtResumeProcess            |
-// | low priority      | os.setPriority(pid, 10) = nice 10       | the same call = BELOW_NORMAL_PRIORITY_CLASS   |
+// | priority          | os.setPriority (nice 10 / 0)            | the same call (BELOW_NORMAL / NORMAL)         |
 // | stale aggregator  | /proc/<pid>/stat start time + exe link  | tasklist image name                           |
 //
-// On Windows one PowerShell helper per job answers `temp` / `suspend <pid>` / `resume <pid>` lines
-// on stdin, one reply line each (starting a PowerShell per reading would cost ~0.3 s of CPU each
-// time). Request/reply on purpose: Windows PowerShell 5.1's [Console]::In.ReadLineAsync() blocks,
-// so the helper cannot print readings on its own timer while waiting for commands.
-// Test hook on every OS: AGGREGATOR_FAKE_CPU_TEMP_FILE=<file> reads °C from that file
-// (sensor "fake"); a missing or unreadable file means "no sensor".
+// A temperature reading never throws: it returns `{ ok: false, reason, detail }` (no sensor, no
+// permission, timeout after 3 s, helper failed). A failed reading must never stop an aggregation.
+//
+// On Windows one PowerShell helper (shared by the whole server) answers `temps` / `suspend <pid>` /
+// `resume <pid>` lines on stdin, one reply line each (starting a PowerShell per reading would cost
+// ~0.3 s of CPU each time). Request/reply on purpose: Windows PowerShell 5.1's
+// [Console]::In.ReadLineAsync() blocks, so the helper cannot print readings on its own timer.
+// Test hook on every OS: AGGREGATOR_FAKE_CPU_TEMP_FILE=<file> reads °C from that file (sensor
+// "fake"; the cores are derived from it). A missing file reads as "no sensor".
 
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-export type CpuTemp = { tempC: number; sensor: string };
+/** One reading: package temperature, per-core temperatures if the sensor has them, the chip's critical temperature. */
+export type Temps = { pkg: number; sensor: string; cores: { label: string; c: number }[]; critC: number | null };
+export type TempReason = "no-sensor" | "permission" | "timeout" | "helper-failed" | "error";
+export type TempReading = { ok: true; temps: Temps } | { ok: false; reason: TempReason; detail: string };
 
 const WIN = process.platform === "win32";
 const FAKE = process.env.AGGREGATOR_FAKE_CPU_TEMP_FILE;
+const READ_TIMEOUT_MS = 3000;
 
-async function readFake(file: string): Promise<CpuTemp | null> {
-  try {
-    const v = Number((await readFile(file, "utf8")).trim());
-    return Number.isFinite(v) ? { tempC: v, sensor: "fake" } : null;
-  } catch {
-    return null;
-  }
+const fail = (reason: TempReason, detail: string): TempReading => ({ ok: false, reason, detail });
+const round1 = (c: number) => Math.round(c * 10) / 10;
+
+/** Map a file-system error to a reason. */
+function fsReason(e: unknown, what: string): TempReading {
+  const code = (e as NodeJS.ErrnoException)?.code;
+  if (code === "ENOENT") return fail("no-sensor", `${what} does not exist`);
+  if (code === "EACCES" || code === "EPERM") return fail("permission", `permission denied reading ${what}`);
+  return fail("error", `${what}: ${String(e)}`);
 }
 
-const readNum = async (f: string) => {
+async function readFake(file: string): Promise<TempReading> {
+  let text: string;
   try {
-    const v = Number((await readFile(f, "utf8")).trim());
-    return Number.isFinite(v) ? v : null;
-  } catch {
-    return null;
+    text = await readFile(file, "utf8");
+  } catch (e) {
+    return fsReason(e, file);
   }
-};
+  const v = Number(text.trim());
+  if (!Number.isFinite(v)) return fail("error", `${file} does not hold a number`);
+  // Cores a little below the package, as real sensors read.
+  return { ok: true, temps: { pkg: v, sensor: "fake", cores: [0, 1, 2, 3].map((i) => ({ label: `Core ${i}`, c: round1(v - [1, 2, 3, 1.5][i]) })), critC: 100 } };
+}
 
-/** Linux: the CPU package temperature, best sensor first. */
-async function readLinux(): Promise<CpuTemp | null> {
-  const zones = await readdir("/sys/class/thermal").catch(() => [] as string[]);
-  const zoneTypes = await Promise.all(
-    zones.filter((z) => z.startsWith("thermal_zone")).map(async (z) => ({ z, type: (await readFile(`/sys/class/thermal/${z}/type`, "utf8").catch(() => "")).trim() })),
-  );
-  const fromZone = async (pick: (t: string) => boolean) => {
-    for (const { z, type } of zoneTypes) {
-      if (!pick(type)) continue;
-      const v = await readNum(`/sys/class/thermal/${z}/temp`);
-      if (v !== null && v > 0) return { tempC: v / 1000, sensor: type };
-    }
-    return null;
-  };
-  const pkg = await fromZone((t) => t === "x86_pkg_temp");
-  if (pkg) return pkg;
-  // hwmon: Intel coretemp "Package id 0", AMD k10temp "Tctl".
-  const mons = await readdir("/sys/class/hwmon").catch(() => [] as string[]);
+async function readNum(f: string): Promise<number | null> {
+  const v = Number((await readFile(f, "utf8")).trim());
+  return Number.isFinite(v) ? v : null;
+}
+
+/** Linux: hwmon coretemp / k10temp (package + cores), else a CPU thermal zone (package only). */
+async function readLinux(): Promise<TempReading> {
+  let firstError: TempReading | null = null;
+  const note = (e: unknown, what: string) => (firstError ??= fsReason(e, what));
+  const mons = await readdir("/sys/class/hwmon").catch((e) => (note(e, "/sys/class/hwmon"), [] as string[]));
   for (const h of mons) {
     const dir = `/sys/class/hwmon/${h}`;
     const name = (await readFile(`${dir}/name`, "utf8").catch(() => "")).trim();
     if (name !== "coretemp" && name !== "k10temp") continue;
-    const files = await readdir(dir).catch(() => [] as string[]);
-    const labels = files.filter((f) => /^temp\d+_label$/.test(f));
-    for (const l of labels) {
-      const label = (await readFile(`${dir}/${l}`, "utf8").catch(() => "")).trim();
-      if (label.startsWith("Package id") || label === "Tctl" || label === "Tdie") {
+    try {
+      const files = await readdir(dir);
+      let pkg: number | null = null;
+      let critC: number | null = null;
+      const cores: { label: string; c: number }[] = [];
+      for (const l of files.filter((f) => /^temp\d+_label$/.test(f)).sort((a, b) => parseInt(a.slice(4)) - parseInt(b.slice(4)))) {
+        const label = (await readFile(`${dir}/${l}`, "utf8")).trim();
         const v = await readNum(`${dir}/${l.replace("_label", "_input")}`);
-        if (v !== null && v > 0) return { tempC: v / 1000, sensor: `${name} ${label}` };
+        if (v === null || v <= 0) continue;
+        if (label.startsWith("Package id") || label === "Tctl" || label === "Tdie") {
+          if (pkg === null) {
+            pkg = v / 1000;
+            const crit = await readNum(`${dir}/${l.replace("_label", "_crit")}`).catch(() => null);
+            critC = crit ? crit / 1000 : null;
+          }
+        } else if (label.startsWith("Core") || label.startsWith("Tccd")) {
+          cores.push({ label, c: round1(v / 1000) });
+        }
+      }
+      if (pkg !== null) return { ok: true, temps: { pkg: round1(pkg), sensor: name, cores, critC } };
+    } catch (e) {
+      note(e, dir);
+    }
+  }
+  // No hwmon CPU sensor: a thermal zone (package temperature only).
+  const zones = await readdir("/sys/class/thermal").catch((e) => (note(e, "/sys/class/thermal"), [] as string[]));
+  const types = await Promise.all(
+    zones.filter((z) => z.startsWith("thermal_zone")).map(async (z) => ({ z, type: (await readFile(`/sys/class/thermal/${z}/type`, "utf8").catch(() => "")).trim() })),
+  );
+  for (const pick of [(t: string) => t === "x86_pkg_temp", (t: string) => /cpu/i.test(t)]) {
+    for (const { z, type } of types) {
+      if (!pick(type)) continue;
+      try {
+        const v = await readNum(`/sys/class/thermal/${z}/temp`);
+        if (v !== null && v > 0) return { ok: true, temps: { pkg: round1(v / 1000), sensor: type, cores: [], critC: null } };
+      } catch (e) {
+        note(e, `/sys/class/thermal/${z}/temp`);
       }
     }
   }
-  return fromZone((t) => /cpu/i.test(t));
+  return firstError ?? fail("no-sensor", "no CPU temperature sensor found (hwmon coretemp/k10temp, thermal zone x86_pkg_temp)");
+}
+
+/** Never let a reading take longer than READ_TIMEOUT_MS (a stuck sysfs/FIFO/WMI read). */
+function withTimeout(p: Promise<TempReading>): Promise<TempReading> {
+  return new Promise((resolve) => {
+    const t = setTimeout(() => resolve(fail("timeout", `no answer from the sensor within ${READ_TIMEOUT_MS / 1000} s`)), READ_TIMEOUT_MS);
+    p.then(
+      (r) => (clearTimeout(t), resolve(r)),
+      (e) => (clearTimeout(t), resolve(fail("error", String(e)))),
+    );
+  });
 }
 
 // ------------------------------------------------------------------------------------ Windows
 
-/** PowerShell helper, one reply line per stdin line: `temp` → `temp <°C> <sensor>` | `temp none`; `suspend|resume <pid>` → `done <ntstatus>`. */
+/** PowerShell helper, one reply line per stdin line: `temps` → `temps <json>` | `temps none <detail>`; `suspend|resume <pid>` → `done <ntstatus>`. */
 const WIN_HELPER = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -TypeDefinition @"
@@ -101,22 +147,29 @@ public static class VoterStarkNt {
   }
 }
 "@
-function Read-Temp {
+function Read-Temps {
   foreach ($ns in 'root/LibreHardwareMonitor', 'root/OpenHardwareMonitor') {
-    $s = Get-CimInstance -Namespace $ns -ClassName Sensor | Where-Object {
-      $_.SensorType -eq 'Temperature' -and ($_.Name -like 'CPU Package*' -or $_.Name -like '*Tctl*' -or $_.Name -like '*Tdie*')
-    } | Select-Object -First 1
-    if ($s) { return "temp $([math]::Round([double]$s.Value, 1)) $($ns.Split('/')[1])" }
+    $all = @(Get-CimInstance -Namespace $ns -ClassName Sensor | Where-Object { $_.SensorType -eq 'Temperature' })
+    if ($all.Count -eq 0) { continue }
+    $pkg = $all | Where-Object { $_.Name -like 'CPU Package*' -or $_.Name -like '*Tctl*' -or $_.Name -like '*Tdie*' } | Select-Object -First 1
+    if (-not $pkg) { continue }
+    $cores = @($all | Where-Object { $_.Name -match '^CPU Core #\d+$' } | Sort-Object { [int]($_.Name -replace '\D', '') } |
+      ForEach-Object { @{ label = $_.Name; c = [math]::Round([double]$_.Value, 1) } })
+    $o = @{ pkg = [math]::Round([double]$pkg.Value, 1); sensor = $ns.Split('/')[1]; cores = $cores; critC = $null }
+    return "temps " + (ConvertTo-Json $o -Compress -Depth 4)
   }
   $z = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature | Select-Object -First 1
-  if ($z) { return "temp $([math]::Round($z.CurrentTemperature / 10 - 273.15, 1)) acpi-thermal-zone" }
-  return 'temp none'
+  if ($z) {
+    $o = @{ pkg = [math]::Round($z.CurrentTemperature / 10 - 273.15, 1); sensor = 'acpi-thermal-zone'; cores = @(); critC = $null }
+    return "temps " + (ConvertTo-Json $o -Compress -Depth 4)
+  }
+  return 'temps none LibreHardwareMonitor (or OpenHardwareMonitor) is not running and no ACPI thermal zone is readable'
 }
 function Say($line) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }
-if ($args.Count -gt 0 -and $args[0] -eq 'once') { Say (Read-Temp); exit }
+if ($args.Count -gt 0 -and $args[0] -eq 'once') { Say (Read-Temps); exit }
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   $p = $line.Trim().Split(' ')
-  if ($p[0] -eq 'temp') { Say (Read-Temp) }
+  if ($p[0] -eq 'temps') { Say (Read-Temps) }
   elseif ($p.Count -eq 2 -and ($p[0] -eq 'suspend' -or $p[0] -eq 'resume')) {
     Say "done $([VoterStarkNt]::Run([int]$p[1], $p[0] -eq 'suspend'))"
   }
@@ -130,43 +183,35 @@ function powershell(once: boolean): ChildProcessWithoutNullStreams {
   return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], { windowsHide: true });
 }
 
-function parseTemp(line: string): CpuTemp | null | undefined {
-  const m = /^temp (none|(-?[\d.]+) (\S+))$/.exec(line.trim());
-  if (!m) return undefined;
-  return m[1] === "none" ? null : { tempC: Number(m[2]), sensor: m[3] };
+function parseTemps(line: string | null): TempReading {
+  if (line === null) return fail("helper-failed", "the PowerShell helper did not answer");
+  const none = /^temps none (.*)$/.exec(line);
+  if (none) return fail("no-sensor", none[1]);
+  const m = /^temps (\{.*\})$/.exec(line);
+  if (!m) return fail("helper-failed", `unexpected answer from the helper: ${line.slice(0, 120)}`);
+  try {
+    const o = JSON.parse(m[1]) as { pkg: number; sensor: string; cores?: { label: string; c: number }[] | { label: string; c: number }; critC?: number | null };
+    // ConvertTo-Json writes a one-element array as an object.
+    const cores = Array.isArray(o.cores) ? o.cores : o.cores ? [o.cores] : [];
+    if (!Number.isFinite(o.pkg)) return fail("error", "the sensor reported no package temperature");
+    return { ok: true, temps: { pkg: o.pkg, sensor: o.sensor, cores, critC: o.critC ?? null } };
+  } catch (e) {
+    return fail("helper-failed", `could not parse the helper's answer: ${e}`);
+  }
 }
 
-// ------------------------------------------------------------------------------------ Monitor
-
-/** Watches one running aggregator: temperature readings and pause/resume. Close it when the job ends. */
-export interface CpuMonitor {
-  read(): Promise<CpuTemp | null>;
-  suspend(pid: number): Promise<boolean>;
-  resume(pid: number): Promise<boolean>;
-  close(): void;
-}
-
-class UnixMonitor implements CpuMonitor {
-  read() {
-    return FAKE ? readFake(FAKE) : process.platform === "linux" ? readLinux() : Promise.resolve(null);
-  }
-  async suspend(pid: number) {
-    return signal(pid, "SIGSTOP");
-  }
-  async resume(pid: number) {
-    return signal(pid, "SIGCONT");
-  }
-  close() {}
-}
-
-class WindowsMonitor implements CpuMonitor {
+/** The shared PowerShell helper (Windows). Restarted on demand, at most MAX_RESTARTS times in a row without a good answer. */
+class WindowsHelper {
   private ps: ChildProcessWithoutNullStreams | null = null;
-  /** Replies come back in request order, one line each. */
   private waiting: ((line: string | null) => void)[] = [];
   private partial = "";
+  private restarts = 0;
+  private static MAX_RESTARTS = 3;
 
   private helper(): ChildProcessWithoutNullStreams | null {
     if (this.ps && this.ps.exitCode === null) return this.ps;
+    if (this.restarts >= WindowsHelper.MAX_RESTARTS) return null;
+    this.restarts++;
     try {
       const ps = powershell(false);
       ps.stdout.on("data", (d) => {
@@ -187,38 +232,28 @@ class WindowsMonitor implements CpuMonitor {
       return null;
     }
   }
-  /** Send one command and wait for its reply line (null: no helper, it died, or no reply in 15 s). */
-  private ask(cmd: string): Promise<string | null> {
+  /** One command, one reply line (null: no helper, it died, or no reply within READ_TIMEOUT_MS + 2 s). */
+  ask(cmd: string): Promise<string | null> {
     const ps = this.helper();
     if (!ps) return Promise.resolve(null);
     return new Promise((resolve) => {
       const reply = (line: string | null) => {
         clearTimeout(timer);
+        if (line !== null) this.restarts = 0;
         resolve(line);
       };
       // A reply that never comes would shift every later one: restart the helper instead.
       const timer = setTimeout(() => {
         const i = this.waiting.indexOf(reply);
         if (i >= 0) this.waiting.splice(i, 1);
-        this.close();
+        this.kill();
         resolve(null);
-      }, 15_000);
+      }, READ_TIMEOUT_MS + 2000);
       this.waiting.push(reply);
       ps.stdin.write(`${cmd}\n`);
     });
   }
-  async read() {
-    if (FAKE) return readFake(FAKE);
-    const line = await this.ask("temp");
-    return line ? (parseTemp(line) ?? null) : null;
-  }
-  async suspend(pid: number) {
-    return /^done 0$/.test((await this.ask(`suspend ${pid}`)) ?? "");
-  }
-  async resume(pid: number) {
-    return /^done 0$/.test((await this.ask(`resume ${pid}`)) ?? "");
-  }
-  close() {
+  kill() {
     const ps = this.ps;
     this.ps = null;
     for (const w of this.waiting.splice(0)) w(null);
@@ -227,9 +262,34 @@ class WindowsMonitor implements CpuMonitor {
   }
 }
 
-export function openMonitor(): CpuMonitor {
-  return WIN ? new WindowsMonitor() : new UnixMonitor();
+const g = globalThis as typeof globalThis & { __cpuHelper?: WindowsHelper; __tempCache?: { at: number; reading: Promise<TempReading> }; __tempInFlight?: boolean };
+const winHelper = () => (g.__cpuHelper ??= new WindowsHelper());
+
+/**
+ * The current CPU temperatures. Never throws and never takes longer than ~3 s. Readings are
+ * shared for a moment (the job's guard and the live chart poll at the same time).
+ */
+export function readTemps(): Promise<TempReading> {
+  const now = Date.now();
+  const fresh = WIN ? 1800 : 800;
+  if (g.__tempCache && now - g.__tempCache.at < fresh) return g.__tempCache.reading;
+  // A read that never returns (a stuck driver) must not pile up: no new read until it settles.
+  if (g.__tempInFlight) return Promise.resolve(fail("timeout", "the previous sensor reading has not returned yet"));
+  g.__tempInFlight = true;
+  const raw = FAKE ? readFake(FAKE) : process.platform === "linux" ? readLinux() : WIN ? winHelper().ask("temps").then(parseTemps) : Promise.resolve(fail("no-sensor", `no temperature support on ${process.platform}`));
+  raw.catch(() => {}).finally(() => (g.__tempInFlight = false));
+  const reading = withTimeout(raw);
+  g.__tempCache = { at: now, reading };
+  return reading;
 }
+
+/** Plain-language reason, for the page. */
+export function reasonText(r: Extract<TempReading, { ok: false }>): string {
+  const what = { "no-sensor": "no CPU temperature sensor", permission: "no permission to read the sensor", timeout: "the sensor did not answer", "helper-failed": "the Windows sensor helper failed", error: "the sensor could not be read" }[r.reason];
+  return `${what} (${r.detail})`;
+}
+
+// ------------------------------------------------------------------------------------ pause / resume
 
 function signal(pid: number, sig: NodeJS.Signals): boolean {
   try {
@@ -240,6 +300,18 @@ function signal(pid: number, sig: NodeJS.Signals): boolean {
   }
 }
 
+/** Pause the aggregator (Unix SIGSTOP, Windows NtSuspendProcess). */
+export async function suspend(pid: number): Promise<boolean> {
+  if (!WIN) return signal(pid, "SIGSTOP");
+  return /^done 0$/.test((await winHelper().ask(`suspend ${pid}`)) ?? "");
+}
+
+/** Resume the aggregator (Unix SIGCONT, Windows NtResumeProcess). */
+export async function resume(pid: number): Promise<boolean> {
+  if (!WIN) return signal(pid, "SIGCONT");
+  return /^done 0$/.test((await winHelper().ask(`resume ${pid}`)) ?? "");
+}
+
 /**
  * Resume a process synchronously, for exit hooks (which must not await). Unix only: on Windows
  * TerminateProcess ends a suspended process anyway, so a kill needs no resume first.
@@ -248,36 +320,15 @@ export function resumeSync(pid: number) {
   if (!WIN) signal(pid, "SIGCONT");
 }
 
-let cached: { at: number; value: CpuTemp | null } | null = null;
-/** One reading for /api/info and the setup screen (cached 10 s; a Windows reading starts PowerShell). */
-export async function readCpuTempOnce(): Promise<CpuTemp | null> {
-  if (cached && Date.now() - cached.at < 10_000) return cached.value;
-  let value: CpuTemp | null = null;
-  if (FAKE) value = await readFake(FAKE);
-  else if (process.platform === "linux") value = await readLinux();
-  else if (WIN) {
-    value = await new Promise<CpuTemp | null>((resolve) => {
-      let out = "";
-      const ps = powershell(true);
-      const timer = setTimeout(() => (ps.kill(), resolve(null)), 15_000);
-      ps.stdout.on("data", (d) => (out += d));
-      ps.on("error", () => (clearTimeout(timer), resolve(null)));
-      ps.on("close", () => {
-        clearTimeout(timer);
-        resolve(parseTemp(out.split(/\r?\n/)[0] ?? "") ?? null);
-      });
-    });
-  }
-  cached = { at: Date.now(), value };
-  return value;
-}
-
-/** Lower a process to "below normal" (nice 10). Returns an error message, or null. */
-export function lowerPriority(pid: number): string | null {
+/** Set a process's priority: low = "below normal" (nice 10), else normal. Returns an error message, or null. */
+export function setLowPriority(pid: number, low: boolean): string | null {
   try {
-    os.setPriority(pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+    os.setPriority(pid, low ? os.constants.priority.PRIORITY_BELOW_NORMAL : os.constants.priority.PRIORITY_NORMAL);
     return null;
   } catch (e) {
+    // Node wraps it as ERR_SYSTEM_ERROR with the errno in `info.code` / the message.
+    const denied = /EACCES|EPERM|permission denied/i.test(`${(e as { info?: { code?: string } })?.info?.code ?? ""} ${String(e)}`);
+    if (!low && denied) return "the operating system does not let a normal user raise a process's priority again (needs admin rights)";
     return String(e);
   }
 }
@@ -285,7 +336,11 @@ export function lowerPriority(pid: number): string | null {
 // ------------------------------------------------------------------------------------ stale aggregator
 
 /** What jobs.ts writes to `proofs/work/active-aggregator.json` while an aggregator runs. */
-export type ActiveRecord = { pid: number; startTicks: string | null; bin: string };
+export type ActiveRecord = {
+  pid: number; startTicks: string | null; bin: string;
+  /** The server that started it (older records lack it). */
+  server?: { pid: number; startTicks: string | null };
+};
 
 /** Linux: field 22 of /proc/<pid>/stat (start time in clock ticks); tells a reused pid apart. */
 export async function startTicks(pid: number): Promise<string | null> {
@@ -325,6 +380,18 @@ const alive = (pid: number) => {
     return false;
   }
 };
+
+/**
+ * Is the server that started the recorded aggregator still running (another server sharing this
+ * `proofs/` folder, e.g. a second dev server)? Then it is not a leftover and must be left alone.
+ */
+export async function ownerAlive(rec: ActiveRecord): Promise<boolean> {
+  const s = rec.server;
+  if (!s || !Number.isInteger(s.pid) || s.pid === process.pid || !alive(s.pid)) return false;
+  // Linux: also the same start time (the pid may have been reused by another program).
+  if (process.platform === "linux" && s.startTicks !== null) return (await startTicks(s.pid)) === s.startTicks;
+  return true;
+}
 
 /**
  * Stop an aggregator a hard-killed server left behind (it may be paused, so its own parent

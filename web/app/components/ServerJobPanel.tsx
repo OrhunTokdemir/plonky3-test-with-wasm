@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { clock, fmtMs } from "../lib/format";
-import type { JobState } from "../lib/types";
+import { CPU_LIMITS, cpuError, type CpuSettings, type JobState } from "../lib/types";
 import { useConfirm } from "./ConfirmDialog";
 import { CopyButton, Spinner, useTicker } from "./ui";
 
@@ -14,7 +14,9 @@ const OPEN_KEY = "voter-stark-jobbar-open";
  * "Job details" toggle. The details (time limit, keep running, Linux kill commands with the
  * process id) fold out below the line; closed by default, the choice is remembered.
  */
-export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimit, onKeepAlive, onThermalGuard }: {
+export type CpuChange = Partial<Pick<CpuSettings, "thermalGuard" | "lowerC" | "upperC" | "lowPriority">>;
+
+export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimit, onKeepAlive, onCpuChange }: {
   job: JobState;
   /** What the page is doing, e.g. "building the aggregate proof". */
   label: string | null;
@@ -23,8 +25,8 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
   onExtend: (minutes: number) => void;
   onNoLimit: () => void;
   onKeepAlive: (on: boolean) => void;
-  /** Switch the job's thermal guard; off also resumes a paused job ("Resume now"). */
-  onThermalGuard: (on: boolean) => void;
+  /** Change the running job's thermal guard, its limits or its priority; resolves to the server's note, if any. */
+  onCpuChange: (change: CpuChange) => Promise<string | undefined>;
 }) {
   useTicker(true, 1000);
   const [open, setOpen] = useState(false);
@@ -73,20 +75,14 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
           <Spinner /> {label ? <span className="job-bar-label">Running: {label} · </span> : null}server job <span className="mono">{job.jobId.slice(0, 8)}</span>
           {" · "}
           {job.status === "queued" ? "queued" : <>pid <b className="mono">{pid ?? "–"}</b> · {fmtMs(elapsed)}</>}
-          {paused ? (
-            <span className="warn-text">
-              {" · "}⏸ Paused for cooling: CPU {Math.round(job.cpuTempC ?? paused.tempC)} °C, resumes at {job.cpu?.resumeAtC ?? "–"} °C ({fmtMs(now - paused.since)}, time limit paused)
-            </span>
-          ) : (
-            job.cpuTempC != null && <span className="muted"> · CPU {Math.round(job.cpuTempC)} °C</span>
-          )}
+          {job.status === "running" && <CpuText job={job} now={now} />}
           {left !== null && !paused && <span className={nearLimit ? "warn-text" : "muted"}> · {fmtMs(left)} left</span>}
           {job.limitMs === null && <span className="muted"> · no time limit</span>}
           {stopping && <span className="warn-text"> · {stopping}</span>}
         </span>
         <span className="spacer" />
         {paused && (
-          <button className="btn small" title="Resume the aggregator now and stop guarding the temperature for this job" onClick={() => onThermalGuard(false)}>
+          <button className="btn small" title="Switch the thermal guard off for this job: the aggregator runs at full speed again" onClick={() => void onCpuChange({ thermalGuard: false })}>
             ▶ Resume now
           </button>
         )}
@@ -129,19 +125,7 @@ export function ServerJobBar({ job, label, keepAlive, onStop, onExtend, onNoLimi
             <button className="btn small" onClick={() => onExtend(10)}>+10 min</button>
             <button className="btn small" onClick={onNoLimit} disabled={job.limitMs === null}>No limit</button>
           </div>
-          {job.cpu && (
-            <div className="job-details-row">
-              <label className="check">
-                <input type="checkbox" checked={job.cpu.thermalGuard} onChange={(e) => onThermalGuard(e.target.checked)} /> Pause when the CPU is hot
-              </label>
-              <span className="muted small">
-                pause at {job.cpu.pauseAtC} °C, resume at {job.cpu.resumeAtC} °C ·{" "}
-                {job.cpuSensor ? `sensor ${job.cpuSensor}` : "no temperature sensor on this server"}
-                {job.pauses ? ` · paused ${job.pauses}× so far, ${fmtMs(job.pausedMs ?? 0)} in all` : ""} ·{" "}
-                {job.cpu.lowPriority ? "low priority" : "normal priority"}
-              </span>
-            </div>
-          )}
+          {job.cpu && typeof job.cpu.lowerC === "number" && <LiveCpuControls job={job} cpu={job.cpu} onCpuChange={onCpuChange} />}
           <div className="job-details-row">
             <label className="check">
               <input type="checkbox" checked={keepAlive} onChange={(e) => onKeepAlive(e.target.checked)} /> keep running if I close this page
@@ -175,6 +159,78 @@ function Commands({ rows }: { rows: [string, string][] }) {
           <CopyButton text={cmd} />
         </div>
       ))}
+    </div>
+  );
+}
+
+/** " · CPU 84 °C · running 70% (target 85 °C)", " · CPU – (no reading)", " · ⏸ Stopped: CPU at the 95 °C upper limit". */
+function CpuText({ job, now }: { job: JobState; now: number }) {
+  const cpu = job.cpu;
+  const guard = !!cpu?.thermalGuard && typeof cpu.lowerC === "number";
+  if (job.paused && cpu) {
+    return (
+      <span className="warn-text">
+        {" · "}⏸ Stopped: CPU {Math.round(job.cpuTempC ?? job.paused.tempC)} °C, at the {cpu.upperC} °C upper limit; runs again at {cpu.lowerC} °C ({fmtMs(now - job.paused.since)}, time limit paused)
+      </span>
+    );
+  }
+  if (job.cpuTempC == null) {
+    return (
+      <span className={guard ? "warn-text" : "muted"} title={job.thermalNote ?? undefined}>
+        {" · "}CPU – (no reading{guard ? ": thermal guard inactive" : ""})
+      </span>
+    );
+  }
+  const duty = job.duty ?? 1;
+  return (
+    <span className="muted">
+      {" · "}CPU {Math.round(job.cpuTempC)} °C
+      {guard && <span className={duty < 1 ? "warn-text" : ""}> · running {Math.round(duty * 100)}% (target {cpu!.lowerC} °C)</span>}
+    </span>
+  );
+}
+
+/** Thermal guard on/off, its two limits and the priority of a running job (PATCH, applied within a second). */
+function LiveCpuControls({ job, cpu, onCpuChange }: { job: JobState; cpu: CpuSettings; onCpuChange: (c: CpuChange) => Promise<string | undefined> }) {
+  const [lower, setLower] = useState(String(cpu.lowerC));
+  const [upper, setUpper] = useState(String(cpu.upperC));
+  const [note, setNote] = useState<string | null>(null);
+  // Follow the server's values when they change elsewhere (another tab, the Setup step).
+  useEffect(() => setLower(String(cpu.lowerC)), [cpu.lowerC]);
+  useEffect(() => setUpper(String(cpu.upperC)), [cpu.upperC]);
+  const send = (c: CpuChange) => onCpuChange(c).then((n) => setNote(n ?? null), (e) => setNote(String(e)));
+  const apply = () => {
+    const next = { ...cpu, lowerC: Number(lower), upperC: Number(upper) };
+    const err = cpuError(next);
+    if (err) return setNote(err);
+    if (next.lowerC !== cpu.lowerC || next.upperC !== cpu.upperC) void send({ lowerC: next.lowerC, upperC: next.upperC });
+  };
+  const onKey = (e: React.KeyboardEvent) => e.key === "Enter" && apply();
+  const { lowerMin, lowerMax, upperMax, gap } = CPU_LIMITS;
+  return (
+    <div className="job-details-row cpu-live">
+      <label className="check">
+        <input type="checkbox" checked={cpu.thermalGuard} onChange={(e) => void send({ thermalGuard: e.target.checked })} /> Thermal guard <span className="muted">(experimental)</span>
+      </label>
+      <label>
+        lower limit (holds the CPU here){" "}
+        <input type="number" className="num-input" min={lowerMin} max={lowerMax} value={lower} onChange={(e) => setLower(e.target.value)} onBlur={apply} onKeyDown={onKey} /> °C
+      </label>
+      <label>
+        upper limit (full stop){" "}
+        <input type="number" className="num-input" min={Number(lower) + gap} max={upperMax} value={upper} onChange={(e) => setUpper(e.target.value)} onBlur={apply} onKeyDown={onKey} /> °C
+      </label>
+      <label className="check" title="The operating system lets a normal user lower a process's priority, but not raise it again">
+        <input type="checkbox" checked={cpu.lowPriority} disabled={cpu.lowPriority} onChange={(e) => void send({ lowPriority: e.target.checked })} /> low priority
+        {cpu.lowPriority && <span className="muted small"> (cannot be switched off while it runs)</span>}
+      </label>
+      <span className="muted small">
+        {job.cpuSensor ? `sensor ${job.cpuSensor}` : job.thermalNote ? `no reading: ${job.thermalNote}` : "no reading yet"}
+        {job.cpuTempAvgC != null && ` · 15 s average ${Math.round(job.cpuTempAvgC)} °C`}
+        {job.stoppedMs ? ` · stopped ${fmtMs(job.stoppedMs)} so far` : ""}
+        {job.hardStops ? ` · upper limit hit ${job.hardStops}×` : ""}
+      </span>
+      {note && <span className="warn-text small">{note}</span>}
     </div>
   );
 }

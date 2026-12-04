@@ -5,25 +5,46 @@ export type LogLevel = "info" | "warn" | "error";
 export type LogLine = { at: number; stage: Stage; level: LogLevel; text: string };
 
 /**
- * CPU protection of a server aggregation (web/app/api/aggregate/platform.ts, jobs.ts): pause the
- * aggregator while the CPU is at or above `pauseAtC` (resume at `resumeAtC`), and run it at low
- * priority. Both off = "High performance".
+ * CPU settings of a server aggregation (web/app/api/aggregate/jobs.ts, platform.ts). The thermal
+ * guard is experimental and opt-in: it holds the CPU's average temperature at `lowerC` by running
+ * the aggregator only part of each second, and stops it completely at `upperC`. All four can change
+ * while the job runs (PATCH), except that low priority can only be switched on (raising a
+ * process's priority again needs admin rights).
  */
-export type CpuSettings = { lowPriority: boolean; thermalGuard: boolean; pauseAtC: number; resumeAtC: number };
-export const DEFAULT_CPU: CpuSettings = { lowPriority: true, thermalGuard: true, pauseAtC: 90, resumeAtC: 75 };
-/** Limits the server accepts (route.ts) and the setup inputs use. */
-export const CPU_LIMITS = { pauseMin: 60, pauseMax: 100, resumeMin: 40, gap: 5 };
-export type CpuProfile = "protected" | "performance" | "custom";
+export type CpuSettings = { lowPriority: boolean; thermalGuard: boolean; lowerC: number; upperC: number };
+export const DEFAULT_CPU: CpuSettings = { lowPriority: true, thermalGuard: false, lowerC: 85, upperC: 95 };
+/** Limits the server accepts (route.ts, PATCH) and the inputs use: lowerC in lowerMin..=lowerMax, upperC in lowerC+gap..=upperMax. */
+export const CPU_LIMITS = { lowerMin: 60, lowerMax: 95, upperMax: 100, gap: 5 };
+/** Check settings (from a request or a PATCH merged onto the current ones); an error message or null. */
+export function cpuError(c: CpuSettings): string | null {
+  const { lowerMin, lowerMax, upperMax, gap } = CPU_LIMITS;
+  if (typeof c.lowPriority !== "boolean" || typeof c.thermalGuard !== "boolean") return "cpu.lowPriority and cpu.thermalGuard must be booleans";
+  if (!Number.isInteger(c.lowerC) || c.lowerC < lowerMin || c.lowerC > lowerMax) return `cpu.lowerC must be an integer in ${lowerMin}..=${lowerMax}`;
+  if (!Number.isInteger(c.upperC) || c.upperC < c.lowerC + gap || c.upperC > upperMax) return `cpu.upperC must be an integer in ${c.lowerC + gap}..=${upperMax} (at least ${gap} °C above lowerC)`;
+  return null;
+}
+export type CpuProfile = "normal" | "cool" | "performance" | "custom";
 export function cpuProfile(c: CpuSettings): CpuProfile {
-  if (!c.lowPriority && !c.thermalGuard) return "performance";
-  if (c.lowPriority && c.thermalGuard && c.pauseAtC === DEFAULT_CPU.pauseAtC && c.resumeAtC === DEFAULT_CPU.resumeAtC) return "protected";
+  const std = c.lowerC === DEFAULT_CPU.lowerC && c.upperC === DEFAULT_CPU.upperC;
+  if (c.lowPriority && !c.thermalGuard && std) return "normal";
+  if (c.lowPriority && c.thermalGuard && std) return "cool";
+  if (!c.lowPriority && !c.thermalGuard && std) return "performance";
   return "custom";
 }
-/** "pauses above 90 °C · low priority", "High performance (no CPU protection)", … */
+export const CPU_PROFILES: Record<Exclude<CpuProfile, "custom">, CpuSettings> = {
+  normal: { ...DEFAULT_CPU },
+  cool: { ...DEFAULT_CPU, thermalGuard: true },
+  performance: { ...DEFAULT_CPU, lowPriority: false },
+};
+/** "low priority · thermal guard off", "thermal guard (experimental) 85/95 °C · low priority", … */
 export function cpuSummary(c: CpuSettings): string {
-  const parts = [c.thermalGuard ? `pauses at ${c.pauseAtC} °C` : "", c.lowPriority ? "low priority" : ""].filter(Boolean);
-  return parts.length ? parts.join(" · ") : "High performance (no CPU protection)";
+  return [c.thermalGuard ? `thermal guard (experimental): holds ${c.lowerC} °C, stops at ${c.upperC} °C` : "thermal guard off", c.lowPriority ? "low priority" : "normal priority"].join(" · ");
 }
+
+/** One temperature reading as `/api/thermal` returns it. */
+export type ThermalReading =
+  | { ok: true; at: number; pkg: number; sensor: string; cores: { label: string; c: number }[]; critC: number | null }
+  | { ok: false; at: number; reason: string; detail: string; text: string };
 
 export type ElectionState = {
   depth: number;
@@ -95,6 +116,8 @@ export type AggResult = {
   groupDepth?: number;
   parallel?: number;
   merge?: boolean;
+  /** Vector instructions the aggregator was built with: avx512 | avx2 | none (newer builds). */
+  build?: { simd: string };
   budgetGb?: number;
   /** Budget the request asked for; `budgetGb` is lower when the server had less memory free. */
   budgetRequestedGb?: number;
@@ -143,14 +166,23 @@ export type JobState = {
   limitMs?: number | null;
   deadlineAt?: number | null;
   keepAlive?: boolean;
-  /** CPU protection of the job, and what it did (see `CpuSettings`). */
+  /** CPU settings of the job and what the thermal guard did (see `CpuSettings`, jobs.ts `Job`). */
   cpu?: CpuSettings;
   cpuTempC?: number | null;
+  cpuTempAvgC?: number | null;
   cpuSensor?: string | null;
-  /** Set while the thermal guard holds the aggregator paused. */
+  cores?: { label: string; c: number }[];
+  critC?: number | null;
+  thermalNote?: string | null;
+  duty?: number;
+  /** Set while the guard holds the aggregator stopped at the upper limit. */
   paused?: { since: number; tempC: number } | null;
-  pausedMs?: number;
-  pauses?: number;
+  stoppedMs?: number;
+  hardStops?: number;
+  runShare?: number;
+  tempSeries?: { at: number; pkg: number; max: number }[];
+  /** Thermal guard unavailable when the job started (the user chose to start anyway). */
+  guardUnavailable?: string;
 };
 
 export type AggState = JobState & { ballotBoxTally: number[]; loaded?: boolean; result?: AggResult };
@@ -197,7 +229,7 @@ export type ServerInfo = {
   gitCommit: string | null;
   /** Release version (release package only). */
   version?: string | null;
-  /** CPU temperature now and the sensor it comes from (null: no sensor, the thermal guard is unavailable). */
+  /** CPU temperature now and the sensor it comes from (null: no reading; see /api/thermal for why). */
   cpuTempC?: number | null;
   thermalSensor?: string | null;
 };

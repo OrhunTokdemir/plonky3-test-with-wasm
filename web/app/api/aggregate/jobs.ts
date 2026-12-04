@@ -20,19 +20,20 @@
 //   aggregator was paused (its watchdog frozen too), the next server start stops it, from
 //   `proofs/work/active-aggregator.json`.
 //
-// CPU protection (platform.ts holds the OS-specific parts): the aggregator runs at low priority,
-// and a thermal guard pauses it while the CPU is at or above `pauseAtC` and resumes it at
-// `resumeAtC`; paused time does not count against the time limit. Heat never cancels a job. Every
-// pause must be undone before a kill (a SIGTERM to a stopped Unix process waits for SIGCONT).
+// CPU (platform.ts holds the OS-specific parts): the aggregator runs at low priority by default.
+// The thermal guard is experimental and opt-in (see "thermal guard" below); stopped time does not
+// count against the time limit, and heat never cancels a job. A failed temperature reading never
+// stops a job: the guard just does nothing until readings come back. Every stop must be undone
+// before a kill (a SIGTERM to a stopped Unix process waits for SIGCONT).
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { aggSeconds } from "../../lib/estimates";
+import { aggSeconds, GENERIC_SLOWDOWN } from "../../lib/estimates";
 import { DEFAULT_CPU, type CpuSettings } from "../../lib/types";
-import { lowerPriority, openMonitor, resumeSync, startTicks, stopStale, type ActiveRecord, type CpuMonitor } from "./platform";
+import { ownerAlive, readTemps, reasonText, resume, resumeSync, setLowPriority, startTicks, stopStale, suspend, type ActiveRecord } from "./platform";
 
 /**
  * Root folder: `proofs/` is written here and the aggregator runs here. The repository (`web/..`)
@@ -46,9 +47,6 @@ const JOB_DIR = path.join(REPO, "proofs", "work", "jobs");
 const CHECKPOINT_DIR = path.join(REPO, "proofs", "work", "checkpoints");
 /** The running aggregator `{ pid, startTicks, bin }`, so a later server can stop it if this one dies hard. */
 const ACTIVE_FILE = path.join(REPO, "proofs", "work", "active-aggregator.json");
-/** Thermal guard: read the CPU temperature this often; pause after HOT_READINGS readings in a row at or above pauseAtC. */
-const GUARD_EVERY_MS = 2000;
-const HOT_READINGS = 2;
 const KEEP_JOBS = 50;
 const LOG_LINES = 200;
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -57,11 +55,15 @@ export type JobStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
 /** A job nobody has polled for this long is killed (unless `keepAlive`). */
 export const WATCH_TIMEOUT_MS = 60_000;
-/** Default time limit: max(10 min, 4 x expected), or `AGGREGATOR_TIME_LIMIT_S` seconds if set (e.g. on a slow machine). */
+/**
+ * Default time limit: max(10 min, 4 x expected for the slowest build), or `AGGREGATOR_TIME_LIMIT_S` seconds if set.
+ * The estimates are for the AVX2 build; the generic build is ~5.5x slower, so the limit allows for it
+ * (a job that stops polling is still killed after 60 s, whatever the limit).
+ */
 export function defaultLimitMs(ballots: number, budgetGb?: number): number {
   const env = Number(process.env.AGGREGATOR_TIME_LIMIT_S);
   if (Number.isFinite(env) && env > 0) return env * 1000;
-  return Math.max(10 * 60_000, 4 * aggSeconds(ballots, budgetGb) * 1000);
+  return Math.max(10 * 60_000, 4 * GENERIC_SLOWDOWN * aggSeconds(ballots, budgetGb) * 1000);
 }
 export type Job = {
   id: string;
@@ -92,20 +94,36 @@ export type Job = {
   cancelReason?: string;
   /** Job whose checkpoint folder (finished group proofs) this job reuses; its own id if none. */
   checkpointOf: string;
-  /** CPU protection settings (thermalGuard can change while it runs: PATCH). */
+  /** CPU settings (thermal guard, its limits and low priority can change while it runs: PATCH). */
   cpu: CpuSettings;
-  /** Last CPU temperature reading while it ran, and its sensor (null: no sensor). */
+  /** Last reading while it ran (null: none), its sensor, per-core values, the 15 s average, the chip's critical temperature. */
   cpuTempC?: number | null;
   cpuSensor?: string | null;
-  /** Set while the thermal guard holds the aggregator paused. */
+  cores?: { label: string; c: number }[];
+  cpuTempAvgC?: number | null;
+  critC?: number | null;
+  /** Why there is no reading, while there is none. */
+  thermalNote?: string | null;
+  /** Thermal guard: share of each second the aggregator runs now; set while it is stopped at the upper limit. */
+  duty: number;
   paused?: { since: number; tempC: number; stage: string } | null;
-  /** Total time paused for cooling, and how often. */
-  pausedMs: number;
-  pauses: number;
+  /** Total time stopped by the guard, how often the upper limit was hit, and the share of the run time it ran (once finished). */
+  stoppedMs: number;
+  hardStops: number;
+  runShare?: number;
+  /** The page found no temperature reading before the start and the user chose to start anyway: why. */
+  guardUnavailable?: string;
+  /** Package and hottest-core temperature every 10 s, for the reports. */
+  tempSeries: { at: number; pkg: number; max: number }[];
 };
 
-/** Per running job: the CPU monitor and its timer. */
-type Guard = { monitor: CpuMonitor; timer: ReturnType<typeof setInterval>; pid: number; hot: number; busy: boolean; warned: boolean };
+/** Per running job: the thermal controller's state. */
+type Guard = {
+  pid: number; timer: ReturnType<typeof setInterval>; busy: boolean;
+  ema: number | null; lastAt: number; lastAdjust: number; duty: number; hot: number; hard: boolean;
+  stoppedSince: number | null; stopTimer: ReturnType<typeof setTimeout> | null;
+  noReading: boolean; everRead: boolean; lastSeries: number;
+};
 
 type Store = {
   jobs: Map<string, Job>; bodies: Map<string, string>; queue: string[]; running: boolean;
@@ -126,7 +144,7 @@ store.guards ??= new Map();
  * that earlier job is used, so its finished groups are reused (the aggregator re-verifies them
  * and ignores any that do not match these ballots).
  */
-export function startJob(body: string, depth: number, ballots: number, keepAlive = false, resumeOf?: string, budgetGb?: number, cpu: CpuSettings = DEFAULT_CPU): Job {
+export function startJob(body: string, depth: number, ballots: number, keepAlive = false, resumeOf?: string, budgetGb?: number, cpu: CpuSettings = DEFAULT_CPU, guardUnavailable?: string): Job {
   ensureSafety();
   const now = Date.now();
   const id = randomUUID();
@@ -134,7 +152,7 @@ export function startJob(body: string, depth: number, ballots: number, keepAlive
   const job: Job = {
     id, depth, ballots, status: "queued", stage: "queued", stages: [], log: [], createdAt: now,
     limitMs: defaultLimitMs(ballots, budgetGb), keepAlive, lastPolledAt: now, checkpointOf,
-    cpu: { ...cpu }, pausedMs: 0, pauses: 0,
+    cpu: { ...cpu }, duty: 1, stoppedMs: 0, hardStops: 0, tempSeries: [], guardUnavailable,
   };
   const withCheckpoint = body.replace(/\}\s*$/, `,"checkpointDir":${JSON.stringify(`proofs/work/checkpoints/${checkpointOf}`)}}`);
   store.jobs.set(job.id, job);
@@ -173,8 +191,8 @@ export function cancelJob(id: string, reason: string): Job | null {
     job.cancelReason ??= reason;
     job.log.push({ at: Date.now(), line: `server: stopping the aggregator (pid ${job.pid}): ${reason}` });
     if (child && child.exitCode === null && child.signalCode === null) {
-      // A paused Unix process would hold SIGTERM until SIGCONT.
-      if (job.paused && child.pid) resumeSync(child.pid);
+      // A stopped Unix process would hold SIGTERM until SIGCONT.
+      releaseGuard(job, child.pid);
       child.kill("SIGTERM");
       setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -184,15 +202,45 @@ export function cancelJob(id: string, reason: string): Job | null {
   return job;
 }
 
-/** Change a job's time limit, detach flag or thermal guard (off = resume now if paused). */
-export async function updateJob(id: string, change: { extendMinutes?: number; noLimit?: boolean; keepAlive?: boolean; thermalGuard?: boolean }): Promise<Job | null> {
+export type JobChange = {
+  extendMinutes?: number; noLimit?: boolean; keepAlive?: boolean;
+  thermalGuard?: boolean; lowerC?: number; upperC?: number; lowPriority?: boolean;
+};
+
+/**
+ * Change a running job: time limit, detach flag, thermal guard and its limits (already validated
+ * by the route), priority. Returns the job and a note when a change could not be applied.
+ */
+export async function updateJob(id: string, change: JobChange): Promise<{ job: Job; note?: string } | null> {
   const job = store.jobs.get(id);
   if (!job) return null;
+  let note: string | undefined;
+  const say = (line: string) => job.log.push({ at: Date.now(), line: `server: ${line}` });
   if (change.keepAlive !== undefined) job.keepAlive = change.keepAlive;
-  if (change.thermalGuard !== undefined && job.cpu) {
+  if (job.cpu && (change.lowerC !== undefined || change.upperC !== undefined)) {
+    job.cpu.lowerC = change.lowerC ?? job.cpu.lowerC;
+    job.cpu.upperC = change.upperC ?? job.cpu.upperC;
+    say(`thermal guard limits changed: lower ${job.cpu.lowerC} °C, upper ${job.cpu.upperC} °C`);
+  }
+  if (change.thermalGuard !== undefined && job.cpu && change.thermalGuard !== job.cpu.thermalGuard) {
     job.cpu.thermalGuard = change.thermalGuard;
-    job.log.push({ at: Date.now(), line: `server: thermal guard ${change.thermalGuard ? "on" : "off (by the user)"}` });
-    if (!change.thermalGuard && job.paused) await resumeJob(job, "resumed by the user");
+    say(`thermal guard ${change.thermalGuard ? "on" : "off: the job runs at full speed"}`);
+    const guard = store.guards.get(job.id);
+    if (!change.thermalGuard && guard) {
+      guard.duty = 1;
+      guard.hard = false;
+      await runNow(job, guard);
+    }
+  }
+  if (change.lowPriority !== undefined && job.cpu && change.lowPriority !== job.cpu.lowPriority && job.pid && job.status === "running") {
+    const err = setLowPriority(job.pid, change.lowPriority);
+    if (err) {
+      note = `priority not changed: ${err}`;
+      say(note);
+    } else {
+      job.cpu.lowPriority = change.lowPriority;
+      say(change.lowPriority ? "running at low priority now" : "running at normal priority now");
+    }
   }
   if (change.noLimit) {
     job.limitMs = null;
@@ -203,7 +251,7 @@ export async function updateJob(id: string, change: { extendMinutes?: number; no
     if (job.deadlineAt) job.deadlineAt = Math.max(job.deadlineAt, Date.now()) + add;
   }
   job.lastPolledAt = Date.now();
-  return job;
+  return { job, note };
 }
 
 const fmtLimit = (ms: number) => (ms < 120_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`);
@@ -215,7 +263,7 @@ function ensureSafety() {
       const now = Date.now();
       for (const job of store.jobs.values()) {
         if (job.status !== "queued" && job.status !== "running") continue;
-        // While paused for cooling the time limit stands still (resumeJob moves the deadline).
+        // While stopped at the upper limit the time limit stands still (runNow moves the deadline).
         if (job.status === "running" && job.deadlineAt && !job.paused && now > job.deadlineAt) {
           cancelJob(job.id, `time limit of ${fmtLimit(job.limitMs ?? 0)} reached (extend it next time, or choose No limit)`);
         } else if (!job.keepAlive && now - job.lastPolledAt > WATCH_TIMEOUT_MS) {
@@ -261,6 +309,8 @@ async function stopLeftover() {
   }
   const ours = [...store.children.values()].some((c) => c.pid === rec.pid);
   if (ours) return;
+  // Started by another server that is still running (sharing this proofs/ folder): not a leftover.
+  if (await ownerAlive(rec).catch(() => false)) return;
   const did = await stopStale(rec).catch((e) => `could not check a leftover aggregator (pid ${rec.pid}): ${e}`);
   await rm(ACTIVE_FILE, { force: true });
   if (did) {
@@ -275,11 +325,26 @@ export function checkLeftovers(): Promise<void> {
   return store.leftovers ?? Promise.resolve();
 }
 
-// ---------------------------------------------------------------- thermal guard
+// ---------------------------------------------------------------- CPU temperature and thermal guard
+//
+// Every running job reads the CPU temperature once a second (job.cpuTempC, job.cores, a 10 s
+// series for the reports). With the experimental thermal guard on, a controller holds the smoothed
+// temperature at `lowerC`: in each 1 s period the aggregator runs `duty` of the time and is
+// stopped for the rest; every 5 s `duty` goes down when the average is above `lowerC` and up when
+// it is below. Two raw readings at or above `upperC` stop it completely until the average is back
+// at `lowerC`. A failed reading switches the guard off for that moment: the job runs at full speed.
+
+const TICK_MS = 1000;
+const ADJUST_EVERY_MS = 5000;
+const EMA_TAU_S = 15;
+const SERIES_EVERY_MS = 10_000;
+const MIN_DUTY = 0.1;
 
 function startGuard(job: Job, pid: number) {
-  const monitor = openMonitor();
-  const guard: Guard = { monitor, pid, hot: 0, busy: false, warned: false, timer: setInterval(() => void tick(job, guard), GUARD_EVERY_MS) };
+  const guard: Guard = {
+    pid, timer: setInterval(() => void tick(job, guard), TICK_MS), busy: false, ema: null, lastAt: 0, lastAdjust: Date.now(),
+    duty: 1, hot: 0, hard: false, stoppedSince: null, stopTimer: null, noReading: false, everRead: false, lastSeries: 0,
+  };
   guard.timer.unref();
   store.guards.set(job.id, guard);
   void tick(job, guard);
@@ -289,71 +354,157 @@ async function tick(job: Job, guard: Guard) {
   if (guard.busy || job.status !== "running") return;
   guard.busy = true;
   try {
-    const t = await guard.monitor.read();
-    job.cpuTempC = t ? Math.round(t.tempC * 10) / 10 : null;
-    job.cpuSensor = t?.sensor ?? null;
-    if (!t) {
-      if (job.cpu.thermalGuard && !guard.warned) {
-        guard.warned = true;
-        job.log.push({ at: Date.now(), line: "server: no CPU temperature sensor: the thermal guard is not available for this job" });
-      }
-      return;
-    }
-    if (job.paused) {
-      if (t.tempC <= job.cpu.resumeAtC) await resumeJob(job, `resumed at ${fmtC(t.tempC)}`);
-      return;
-    }
-    if (!job.cpu.thermalGuard) {
-      guard.hot = 0;
-      return;
-    }
-    guard.hot = t.tempC >= job.cpu.pauseAtC ? guard.hot + 1 : 0;
-    if (guard.hot < HOT_READINGS) return;
-    guard.hot = 0;
-    if (await guard.monitor.suspend(guard.pid)) {
-      job.paused = { since: Date.now(), tempC: t.tempC, stage: job.stage };
-      job.log.push({ at: Date.now(), line: `server: CPU at ${fmtC(t.tempC)} (${t.sensor}): aggregator paused until ${job.cpu.resumeAtC} °C` });
-      setStage(job, `paused for cooling at ${fmtC(t.tempC)}`);
-    } else {
-      job.log.push({ at: Date.now(), line: `server: CPU at ${fmtC(t.tempC)} but the aggregator could not be paused` });
-    }
+    await step(job, guard);
+  } catch (e) {
+    // The guard must never break a job: log it once, run at full speed.
+    job.log.push({ at: Date.now(), line: `server: thermal guard error (the job continues at full speed): ${e}` });
+    guard.duty = 1;
+    guard.hard = false;
+    await runNow(job, guard);
   } finally {
     guard.busy = false;
   }
 }
 
-const fmtC = (c: number) => `${Math.round(c)} °C`;
-
-/** Resume a paused job; the paused time is added to the deadline (it does not count against the limit). */
-async function resumeJob(job: Job, why: string) {
-  const guard = store.guards.get(job.id);
-  const p = job.paused;
-  if (!p) return;
-  const ok = guard ? await guard.monitor.resume(guard.pid) : false;
-  if (!ok && guard) {
-    job.log.push({ at: Date.now(), line: "server: could not resume the aggregator" });
+async function step(job: Job, guard: Guard) {
+  const r = await readTemps();
+  const now = Date.now();
+  if (!r.ok) {
+    job.cpuTempC = null;
+    job.cores = [];
+    job.thermalNote = reasonText(r);
+    if (!guard.noReading) {
+      guard.noReading = true;
+      const what = guard.everRead ? "temperature readings stopped" : "no temperature reading";
+      job.log.push({
+        at: now,
+        line: `server: ${what}: ${reasonText(r)}${job.cpu.thermalGuard ? ". The thermal guard is inactive and the job continues at full speed: watch the temperature yourself" : ""}`,
+      });
+    }
+    // Rule: no reading, no throttling.
+    guard.duty = 1;
+    guard.hard = false;
+    guard.ema = null;
+    await runNow(job, guard);
     return;
   }
-  endPause(job, p);
-  job.log.push({ at: Date.now(), line: `server: ${why} after ${fmtLimit(Date.now() - p.since)}` });
-  setStage(job, p.stage);
+  const t = r.temps;
+  if (guard.noReading) {
+    guard.noReading = false;
+    if (guard.everRead) job.log.push({ at: now, line: `server: temperature readings are back (${t.sensor}, ${Math.round(t.pkg)} °C)${job.cpu.thermalGuard ? ": the thermal guard works again" : ""}` });
+  }
+  guard.everRead = true;
+  job.thermalNote = null;
+  job.cpuTempC = t.pkg;
+  job.cpuSensor = t.sensor;
+  job.cores = t.cores;
+  job.critC = t.critC;
+  // Exponential average over ~EMA_TAU_S seconds: spikes of a second or two do not count.
+  const dt = guard.lastAt ? (now - guard.lastAt) / 1000 : 1;
+  guard.lastAt = now;
+  guard.ema = guard.ema === null ? t.pkg : guard.ema + (1 - Math.exp(-dt / EMA_TAU_S)) * (t.pkg - guard.ema);
+  job.cpuTempAvgC = Math.round(guard.ema * 10) / 10;
+  if (now - guard.lastSeries >= SERIES_EVERY_MS) {
+    guard.lastSeries = now;
+    job.tempSeries.push({ at: now, pkg: t.pkg, max: Math.max(t.pkg, ...t.cores.map((c) => c.c)) });
+  }
+
+  if (!job.cpu.thermalGuard) {
+    guard.duty = 1;
+    guard.hard = false;
+    guard.hot = 0;
+    await runNow(job, guard);
+    return;
+  }
+  const { lowerC, upperC } = job.cpu;
+  // Hard limit: two raw readings in a row at or above upperC stop the aggregator completely.
+  guard.hot = t.pkg >= upperC ? guard.hot + 1 : 0;
+  if (!guard.hard && guard.hot >= 2) {
+    guard.hard = true;
+    job.hardStops++;
+    job.log.push({ at: now, line: `server: CPU at ${Math.round(t.pkg)} °C, at the ${upperC} °C upper limit: aggregator stopped until the average is back at ${lowerC} °C` });
+  } else if (guard.hard && guard.ema <= lowerC) {
+    guard.hard = false;
+    guard.duty = 0.5;
+    guard.lastAdjust = now;
+    job.log.push({ at: now, line: `server: average back at ${Math.round(guard.ema)} °C: aggregator runs again (at 50%)` });
+  }
+  if (guard.hard) {
+    await stopNow(job, guard, t.pkg);
+    return;
+  }
+  // Every ADJUST_EVERY_MS: slow down in proportion when above lowerC, speed up gently when well below.
+  if (now - guard.lastAdjust >= ADJUST_EVERY_MS) {
+    guard.lastAdjust = now;
+    const err = guard.ema - lowerC;
+    if (err > 1) guard.duty = Math.max(MIN_DUTY, guard.duty - Math.min(0.25, 0.05 * err));
+    else if (err < -2) guard.duty = Math.min(1, guard.duty + 0.05);
+  }
+  job.duty = Math.round(guard.duty * 100) / 100;
+  await runNow(job, guard);
+  if (guard.duty < 1) {
+    // Run now, stop for the rest of this period; the next tick resumes it.
+    if (guard.stopTimer) clearTimeout(guard.stopTimer);
+    guard.stopTimer = setTimeout(() => {
+      guard.stopTimer = null;
+      if (job.status === "running" && job.cpu.thermalGuard && !guard.noReading) void stopNow(job, guard, null);
+    }, guard.duty * TICK_MS);
+  }
 }
 
-function endPause(job: Job, p: NonNullable<Job["paused"]>) {
-  const ms = Date.now() - p.since;
-  job.pausedMs += ms;
-  job.pauses += 1;
+/** Make sure the aggregator runs; the stopped time moves the deadline (it does not count against the limit). */
+async function runNow(job: Job, guard: Guard) {
+  if (guard.stopTimer) {
+    clearTimeout(guard.stopTimer);
+    guard.stopTimer = null;
+  }
+  if (guard.stoppedSince === null) return;
+  if (!(await resume(guard.pid))) {
+    job.log.push({ at: Date.now(), line: "server: could not resume the aggregator (it is probably gone)" });
+  }
+  const ms = Date.now() - guard.stoppedSince;
+  guard.stoppedSince = null;
+  job.stoppedMs += ms;
   if (job.deadlineAt) job.deadlineAt += ms;
-  job.paused = null;
+  if (job.paused) {
+    setStage(job, job.paused.stage);
+    job.paused = null;
+  }
+}
+
+async function stopNow(job: Job, guard: Guard, tempC: number | null) {
+  if (guard.stoppedSince === null) {
+    if (!(await suspend(guard.pid))) return;
+    guard.stoppedSince = Date.now();
+  }
+  if (guard.hard && !job.paused && tempC !== null) {
+    job.paused = { since: Date.now(), tempC, stage: job.stage };
+    setStage(job, `stopped: CPU at the ${job.cpu.upperC} °C upper limit`);
+  }
+}
+
+/** Synchronous best effort for cancel and exit paths: a stopped Unix process would hold SIGTERM. */
+function releaseGuard(job: Job, pid: number | undefined) {
+  const guard = store.guards.get(job.id);
+  if (guard?.stopTimer) clearTimeout(guard.stopTimer);
+  if (guard) guard.stopTimer = null;
+  if (pid) resumeSync(pid);
 }
 
 function stopGuard(job: Job) {
   const guard = store.guards.get(job.id);
   if (!guard) return;
   clearInterval(guard.timer);
-  guard.monitor.close();
+  if (guard.stopTimer) clearTimeout(guard.stopTimer);
   store.guards.delete(job.id);
-  if (job.paused) endPause(job, job.paused);
+  if (guard.stoppedSince !== null) {
+    job.stoppedMs += Date.now() - guard.stoppedSince;
+    guard.stoppedSince = null;
+  }
+  job.paused = null;
+  job.duty = 1;
+  const ran = (job.finishedAt ?? Date.now()) - (job.startedAt ?? Date.now());
+  job.runShare = ran > 0 ? Math.round((1 - job.stoppedMs / ran) * 100) / 100 : 1;
 }
 
 /** In-memory job, or a finished one from `proofs/work/jobs/`. */
@@ -424,10 +575,19 @@ function run(job: Job, body: string): Promise<void> {
     const pid = child.pid;
     if (pid) {
       if (job.cpu.lowPriority) {
-        const err = lowerPriority(pid);
+        const err = setLowPriority(pid, true);
         job.log.push({ at: Date.now(), line: err ? `server: could not lower the aggregator's priority: ${err}` : "server: running at low priority (below normal, nice 10)" });
       } else {
-        job.log.push({ at: Date.now(), line: "server: running at normal priority (High performance)" });
+        job.log.push({ at: Date.now(), line: "server: running at normal priority" });
+      }
+      job.log.push({
+        at: Date.now(),
+        line: job.cpu.thermalGuard
+          ? `server: thermal guard on (experimental): holds the CPU at ${job.cpu.lowerC} °C, stops it at ${job.cpu.upperC} °C`
+          : "server: thermal guard off",
+      });
+      if (job.guardUnavailable) {
+        job.log.push({ at: Date.now(), line: `server: thermal guard unavailable when the job started (${job.guardUnavailable}); started anyway: watch the temperature yourself` });
       }
       void writeActive(pid);
       startGuard(job, pid);
@@ -453,13 +613,13 @@ function run(job: Job, body: string): Promise<void> {
     child.on("error", (e) => {
       store.children.delete(job.id);
       stopGuard(job);
-      void rm(ACTIVE_FILE, { force: true });
+      void clearActive(pid);
       reject(e);
     });
     child.on("close", (code, signal) => {
       store.children.delete(job.id);
       stopGuard(job);
-      void rm(ACTIVE_FILE, { force: true });
+      void clearActive(pid);
       if (job.cancelReason) {
         job.status = "cancelled";
         job.error = `stopped: ${job.cancelReason}`;
@@ -490,8 +650,18 @@ function run(job: Job, body: string): Promise<void> {
   });
 }
 
+/** Remove the record only if it is still ours (another server may have written its own since). */
+async function clearActive(pid: number | undefined) {
+  try {
+    const rec = JSON.parse(await readFile(ACTIVE_FILE, "utf8")) as ActiveRecord;
+    if (rec.pid === pid) await rm(ACTIVE_FILE, { force: true });
+  } catch {
+    // No record: nothing to do.
+  }
+}
+
 async function writeActive(pid: number) {
-  const rec: ActiveRecord = { pid, startTicks: await startTicks(pid), bin: BIN };
+  const rec: ActiveRecord = { pid, startTicks: await startTicks(pid), bin: BIN, server: { pid: process.pid, startTicks: await startTicks(process.pid) } };
   await mkdir(path.dirname(ACTIVE_FILE), { recursive: true }).catch(() => {});
   await writeFile(ACTIVE_FILE, JSON.stringify(rec)).catch(() => {});
 }
