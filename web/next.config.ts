@@ -8,6 +8,10 @@ const nextConfig: NextConfig = {
   // `sharp`. `cargo xtask dist` leaves sharp (and its LGPL libvips binary, ~19 MB) out of the
   // release package; Next's own server trace would otherwise include it.
   images: { unoptimized: true },
+  // Upgrade reminders in `next dev` / `next build` only for published security advisories.
+  experimental: {
+    agentUpgrade: "security",
+  },
 };
 
 export default nextConfig;

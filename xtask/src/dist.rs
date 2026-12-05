@@ -45,10 +45,27 @@ fn io<T>(r: std::io::Result<T>, what: impl std::fmt::Display) -> Result<T, Strin
     r.map_err(|e| format!("{what}: {e}"))
 }
 
-/// Next's optional image-optimization dependency (sharp + its prebuilt libvips, LGPL-3.0). The app
-/// has no next/image and `images.unoptimized` is set, so it is never loaded; Next's server trace
-/// still lists it, so the package leaves these folders of `web/node_modules` out.
-pub const LEFT_OUT: &[&str] = &["node_modules/sharp", "node_modules/@img"];
+/// Next's optional image-optimization dependencies: sharp + its prebuilt libvips (LGPL-3.0), and
+/// since Next 16.5 `@next/safe-image-optimization` (declared MIT, but its worker binary bundles
+/// the MPL-2.0 `avif-parse`). The app has no next/image and `images.unoptimized` is set, so they
+/// are never loaded; Next's server trace still lists sharp, so the package leaves these folders of
+/// `web/node_modules` out. The per-platform packages are listed by name (exact paths only).
+pub const LEFT_OUT: &[&str] = &[
+    "node_modules/sharp",
+    "node_modules/@img",
+    "node_modules/@next/safe-image-optimization",
+    "node_modules/@next/safe-image-optimization-darwin-arm64",
+    "node_modules/@next/safe-image-optimization-darwin-x64",
+    "node_modules/@next/safe-image-optimization-freebsd-wasm",
+    "node_modules/@next/safe-image-optimization-linux-arm64-gnu",
+    "node_modules/@next/safe-image-optimization-linux-arm64-musl",
+    "node_modules/@next/safe-image-optimization-linux-riscv64-gnu",
+    "node_modules/@next/safe-image-optimization-linux-x64-gnu",
+    "node_modules/@next/safe-image-optimization-linux-x64-musl",
+    "node_modules/@next/safe-image-optimization-webcontainers-wasm",
+    "node_modules/@next/safe-image-optimization-win32-arm64-msvc",
+    "node_modules/@next/safe-image-optimization-win32-x64-msvc",
+];
 
 /// Copies a folder recursively (symlinks are followed: the copy holds plain files).
 fn copy_dir(from: &Path, to: &Path) -> Result<u64, String> {
@@ -480,7 +497,7 @@ pub fn smoke(v: &Values) -> Result<Outcome, String> {
         let bin = pkg.join("bin");
         for d in LEFT_OUT {
             if pkg.join("web").join(d).exists() {
-                return Err(format!("web/{d} must not be in the package (unused, LGPL libvips)"));
+                return Err(format!("web/{d} must not be in the package (unused image optimizer with copyleft parts)"));
             }
         }
         println!("ok: no {} in the package", LEFT_OUT.join(" / "));

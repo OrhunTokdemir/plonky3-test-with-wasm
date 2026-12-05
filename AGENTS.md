@@ -324,8 +324,9 @@ Always build and test with `--release`; recursion is unusably slow in debug.
     `cargo xtask bump-node <version>`.
   - `smoke-dist` checks `/api/info` `node` against the bundled binary and `.nvmrc`. Keep
     setup-node out of the release smoke jobs.
-- The package leaves out `web/node_modules/sharp` and `@img` (`LEFT_OUT` in `xtask/src/dist.rs`;
-  LGPL libvips, never loaded because `images.unoptimized` is set). If you add `next/image`,
+- The package leaves out `web/node_modules/sharp`, `@img` and `@next/safe-image-optimization*`
+  (`LEFT_OUT` in `xtask/src/dist.rs`; LGPL libvips, and MPL-2.0 `avif-parse` inside the
+  declared-MIT worker binary; never loaded because `images.unoptimized` is set). If you add `next/image`,
   revisit this and its licence.
 - **Licences of shipped dependencies** (`xtask/src/licenses.rs`): `cargo xtask licenses` must
   stay green. It runs in `test fast`, `test web` and `dist`.
